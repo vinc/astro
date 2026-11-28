@@ -194,6 +194,15 @@ class ServerTests(ServerCase):
             self.post("/api/focus/auto", {"span": 2})
             self.app.jobs.join(timeout=30)
         self.assertEqual(self.app.hub.logs[-1]["text"], "Autofocus failed: Error: No camera found.")
+        # The failure stays with the job's end for pages that connect later, until the next job starts
+        job = self.latest("job")
+        self.assertEqual((job["name"], job["failed"], job["error"]), (None, "autofocus", "Error: No camera found."))
+        with patch.object(gphoto.subprocess, "run", side_effect=self.fake):
+            self.post("/api/focus/start", {"live": True, "interval": 0.2})
+            self.wait_for(lambda: self.latest("job")["name"] == "focus")
+            self.assertNotIn("error", self.latest("job"))
+            self.post("/api/stop")
+            self.app.jobs.join(timeout=30)
 
     def test_events_stream_replays_the_latest_state(self):
         self.app.hub.send_logs = True

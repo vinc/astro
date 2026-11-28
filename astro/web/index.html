@@ -70,8 +70,10 @@
   select { width: auto; }
   .drive { display: flex; flex-wrap: wrap; gap: 4px; }
   .drive button { white-space: nowrap; padding: 7px 9px; }
-  .title { font-size: 16px; margin: 4px 0 8px; min-height: 1.4em; }
-  .correction { font-size: 22px; font-weight: 600; margin: 4px 0; min-height: 1.4em; }
+  .title { font-size: 16px; margin: 4px 0 8px; }
+  .correction { font-size: 22px; font-weight: 600; margin: 4px 0; }
+  /* An empty line would only leave a gap between the controls and the image */
+  .title:empty, .correction:empty, .report:empty { display: none; }
   .correction.inside { color: var(--good); }
   .report { color: var(--muted); font-size: 13px; margin: 0 0 8px; white-space: pre-line; }
   .report.warning { color: var(--warn); }
@@ -85,6 +87,8 @@
   label.check input { width: auto; }
   .split { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; align-items: start; }
   @media (max-width: 800px) { .split { grid-template-columns: minmax(0, 1fr); } }
+  /* Before any frame, the latest frame's view takes the whole width */
+  .split:has(> .table-wrap[hidden]) { grid-template-columns: minmax(0, 1fr); }
   .table-wrap {
     background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
     max-height: 70vh; overflow: auto;
@@ -120,11 +124,21 @@
     max-height: 180px; overflow-y: auto; white-space: pre-wrap;
   }
   #log .error { color: var(--bad); }
-  #toast {
+  #toasts {
     position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); max-width: calc(100% - 32px);
-    background: #4a2020; border: 1px solid #6a3030; color: var(--text); padding: 8px 14px; border-radius: 8px;
-    display: none; z-index: 5;
+    display: flex; flex-direction: column; gap: 8px; z-index: 5;
   }
+  .toast {
+    background: #4a2020; border: 1px solid #6a3030; color: var(--text); padding: 8px 8px 8px 14px; border-radius: 8px;
+    display: flex; align-items: start; gap: 10px;
+  }
+  .toast.notice { background: #1c3a52; border-color: #2c5878; }
+  .toast span { flex: 1; padding-top: 2px; white-space: pre-line; }
+  .toast button {
+    background: none; border: 0; color: var(--text); font-size: 20px; line-height: 1; padding: 2px 6px;
+    cursor: pointer; border-radius: 4px; opacity: .8;
+  }
+  .toast button:hover { opacity: 1; background: rgba(255, 255, 255, .1); }
 </style>
 </head>
 <body>
@@ -258,7 +272,7 @@
     <div class="title" id="series-title"></div>
     <div class="split">
       <div class="view" id="frame-view"><div class="empty">The latest frame shows here as it is downloaded.</div></div>
-      <div class="table-wrap">
+      <div class="table-wrap" id="frame-table" hidden>
         <table>
           <thead><tr><th class="number">#</th><th>Frame</th><th>HFR</th><th class="number">Stars</th><th class="number">Sky</th><th class="number">Temp</th><th>Status</th></tr></thead>
           <tbody id="frame-rows"></tbody>
@@ -278,6 +292,7 @@
         <button class="action primary" id="stack-start">Stack</button>
       </fieldset>
     </div>
+    <p class="note" id="no-lights" hidden>No light series to stack yet. Light series appear here once captured, in this directory.</p>
     <div id="calibrated" hidden>
       <div class="title" id="calibrated-title"></div>
       <div class="progress" id="stack-progress" hidden>
@@ -294,17 +309,48 @@
   </section>
   <div id="log" hidden></div>
 </main>
-<div id="toast"></div>
+<div id="toasts" role="alert"></div>
 <script>
 const $ = (id) => document.getElementById(id);
 let config = null;
 
-function toast(message) {
-  const box = $("toast");
-  box.textContent = message;
-  box.style.display = "block";
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => { box.style.display = "none"; }, 6000);
+// Messages stay until closed, so one that comes while nobody looks is still seen, and a later one hides none
+function toast(message, {notice = false, failure = null, source = null} = {}) {
+  const box = $("toasts");
+  // The same message twice, such as after reconnecting, shows once
+  if ([...box.children].some((item) => item.firstChild.textContent === message)) return;
+  const item = document.createElement("div");
+  item.className = notice ? "toast notice" : "toast";
+  if (source) item.dataset.source = source;
+  const text = document.createElement("span");
+  text.textContent = message;
+  const close = document.createElement("button");
+  close.textContent = "×";
+  close.title = "Close";
+  close.setAttribute("aria-label", "Close");
+  close.onclick = () => {
+    item.remove();
+    // A failure the server replays on reconnecting is not shown again once closed
+    if (failure !== null) {
+      try { localStorage.setItem(`dismissed-${source}`, String(failure)); } catch (error) { /* ignore */ }
+    }
+  };
+  item.append(text, close);
+  box.append(item);
+}
+
+function showFailure(event) {
+  let dismissed = null;
+  try { dismissed = localStorage.getItem(`dismissed-${event.type}`); } catch (error) { /* ignore */ }
+  if (String(event.time) === dismissed) return;
+  clearFailure(event.type);
+  toast(`${event.failed[0].toUpperCase()}${event.failed.slice(1)} failed: ${event.error}`,
+        {failure: event.time, source: event.type});
+}
+
+// A new job makes the failure of the last one of its kind old news
+function clearFailure(source) {
+  document.querySelectorAll(`#toasts [data-source="${source}"]`).forEach((item) => item.remove());
 }
 
 async function post(path, body = {}) {
@@ -652,6 +698,7 @@ async function loadDirectories() {
   refill($("stack-darks"), found.dark, [["library", "Library"], ["none", "None"]]);
   refill($("stack-flats"), found.flat, [["library", "Library"], ["none", "None"]]);
   $("stack-start").dataset.ready = found.light.length ? "1" : "";
+  $("no-lights").hidden = Boolean(found.light.length);
   updateStackButton();
 }
 
@@ -752,6 +799,8 @@ const handlers = {
   },
   job(event) {
     $("job").textContent = event.name || "nothing";
+    if (event.error) showFailure(event);
+    else if (event.name) clearFailure("job");
     const busy = Boolean(event.name);
     document.querySelectorAll(".starts").forEach((button) => { button.disabled = busy; });
     document.querySelectorAll(".stops").forEach((button) => { button.disabled = !busy; });
@@ -793,6 +842,7 @@ const handlers = {
     });
     // Newest first, where the eye lands
     $("frame-rows").replaceChildren(...rows.reverse());
+    $("frame-table").hidden = !rows.length;
   },
   choices(event) {
     const previous = cameraChoices;
@@ -815,14 +865,16 @@ const handlers = {
     updateStackButton();
     $("stack-progress").hidden = !stackingBusy;
     if (stackingBusy) {
+      clearFailure("stacking");
       showCalibrated();
       $("calibrated-title").textContent = "Stacking…";
       $("stack-bar").style.width = "0";
       $("stack-progress-text").textContent = "";
       stage = {name: null};
-    } else if ($("calibrated-title").textContent.startsWith("Stacking")) {
-      // A finished stack is announced before the job ends, so this one failed
-      $("calibrated-title").textContent = "Stacking failed";
+    } else if (event.error) {
+      showCalibrated();
+      $("calibrated-title").textContent = `Stacking failed: ${event.error}`;
+      showFailure(event);
     }
   },
   stack_progress(event) {
@@ -879,7 +931,7 @@ const handlers = {
     if (event.image) showImage($("center-view"), event.image);
   },
   autofocus(event) {
-    toast(`Focused at step ${event.step > 0 ? "+" : ""}${event.step}, HFR ${event.hfr.toFixed(2)} px`);
+    toast(`Focused at step ${event.step > 0 ? "+" : ""}${event.step}, HFR ${event.hfr.toFixed(2)} px`, {notice: true});
   },
   log(event) { log(`[${timestamp(event.time)}] ${event.text}`, Boolean(event.error)); },
   error(event) { toast(event.message); },
@@ -894,6 +946,16 @@ function connect() {
   events.onerror = () => {
     $("link").classList.remove("on");
     $("camera").textContent = "Server unreachable, reconnecting…";
+    connect.lost = true;
+  };
+  events.onopen = async () => {
+    if (!connect.lost) return;
+    connect.lost = false;
+    // A server restarted with another configuration needs the page set up again from it
+    try {
+      const fresh = await (await fetch("/api/config")).json();
+      if (JSON.stringify(fresh) !== JSON.stringify(config)) location.reload();
+    } catch (error) { /* The next reconnection tries again */ connect.lost = true; }
   };
 }
 

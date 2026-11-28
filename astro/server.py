@@ -198,6 +198,7 @@ class Jobs:
             self.thread.start()
 
     def _run(self, name, function, stop):
+        failure = {}
         try:
             function(stop)
         except Stopped:
@@ -206,12 +207,13 @@ class Jobs:
         except (Exception, SystemExit) as exc:
             message = error_text(exc)
             self.hub.log(f"{name.capitalize()} failed: {message}")
-            self.hub.publish("error", message=message)
+            # Kept with the job's end, so a page that connects later still learns of it, until the next job starts
+            failure = {"failed": name, "error": message}
         finally:
             with self.lock:
                 if self.thread is threading.current_thread():
                     self.name = None
-            self.hub.publish(self.event, name=None)
+            self.hub.publish(self.event, name=None, **failure)
 
     def stop(self):
         with self.lock:
