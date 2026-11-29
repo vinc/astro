@@ -185,11 +185,6 @@ class MasterTests(unittest.TestCase):
             self.assertEqual(steps[-1][0], steps[-1][1])
         self.assertEqual([done for stage, done, _ in reports if stage == "Aligning lights"], [0, 1, 2, 3])
 
-    def test_frames_and_a_master_cannot_be_combined(self):
-        lights, dark_frames = self.session("first")
-        with self.assertRaisesRegex(ValueError, "either calibration frames or a master"):
-            quietly(stack.stack_directory, lights, dark_files=dark_frames, dark_master=dark_frames[0])
-
 
 if __name__ == "__main__":
     unittest.main()

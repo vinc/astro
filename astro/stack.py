@@ -150,14 +150,7 @@ def master_dark(paths, progress=no_progress):
 
 def median_temperature(paths):
     """Return the median sensor temperature recorded in FITS frames, or None when none records one."""
-    temperatures = []
-    for path in paths:
-        try:
-            value = fits.getheader(path).get("CCD-TEMP")
-        except OSError:
-            continue
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            temperatures.append(float(value))
+    temperatures = [value for value in (fits.getheader(path).get("CCD-TEMP") for path in paths) if value is not None]
     return float(np.median(temperatures)) if temperatures else None
 
 def temperature_warning(dark, lights):
@@ -423,8 +416,6 @@ def stack_directory(directory, method="mean", normalize=True, sigma=3,
     # frame to halve the largest offset between frames
     middle = files[len(files) // 2]
 
-    if dark_files and dark_master is not None or flat_files and flat_master is not None:
-        raise ValueError("Use either calibration frames or a master, not both")
     dark = dark_metadata = dark_temperature = None
     dark_count = flat_count = 0
     light_temperature = median_temperature(files) if dark_files or dark_master is not None else None
@@ -434,7 +425,7 @@ def stack_directory(directory, method="mean", normalize=True, sigma=3,
         print(f"Combined {len(dark_files)} dark frames")
     elif dark_master is not None:
         dark, dark_metadata, master_header = read_master(dark_master, DARK_KEYS)
-        dark_count, dark_temperature = master_header.get("NDARKS", 0), master_header.get("CCD-TEMP")
+        dark_count, dark_temperature = master_header["NDARKS"], master_header.get("CCD-TEMP")
         taken = "" if dark_temperature is None else f", taken at {dark_temperature:g} °C"
         print(f"Using the master dark of {Path(dark_master).parent.name}{taken}")
     if dark is not None:
@@ -448,7 +439,7 @@ def stack_directory(directory, method="mean", normalize=True, sigma=3,
         print(f"Combined {len(flat_files)} flat frames")
     elif flat_master is not None:
         flat, flat_metadata, master_header = read_master(flat_master, FLAT_KEYS)
-        flat_count = master_header.get("NFLATS", 0)
+        flat_count = master_header["NFLATS"]
         print(f"Using the master flat of {Path(flat_master).parent.name}")
     saved_alignment = None if realign else alignment.load(directory)
     reused = 0

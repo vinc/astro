@@ -687,8 +687,7 @@ class App:
                 self.save_stack(item[0])
                 self.series_master(item[0])
                 # Last, once nothing else writes into the series, so its time in the library is the final one
-                if item[0].is_dir():
-                    self.record_series(item[0].name)
+                self.record_series(item[0].name)
                 continue
             path, directory, kind, row = item
             try:
@@ -878,12 +877,9 @@ class App:
     @staticmethod
     def master_is_current(path, frames):
         """Tell whether a master was combined from exactly these frames, none of them changed since."""
-        try:
-            if stack.master_sources(path) != {frame.name for frame in frames}:
-                return False
-            made = path.stat().st_mtime
-        except OSError:
+        if not path.exists() or stack.master_sources(path) != {frame.name for frame in frames}:
             return False
+        made = path.stat().st_mtime
         return all(frame.stat().st_mtime <= made for frame in frames)
 
     def series_master(self, directory):

@@ -60,11 +60,8 @@ def shutter_label(seconds):
 
 
 def seconds(label):
-    """Return an exposure time label as a number of seconds, or None when it is not one."""
-    try:
-        return Fraction(str(label))
-    except (ValueError, ZeroDivisionError):
-        return None
+    """Return an exposure time label as a number of seconds, or None when there is none."""
+    return None if label is None else Fraction(str(label))
 
 
 def number(value):
@@ -99,8 +96,7 @@ def describe(directory):
         else:
             value = str(value).strip()
         section[key] = value
-    temperatures = [temperature for _, temperature in readings
-                    if isinstance(temperature, (int, float)) and not isinstance(temperature, bool)]
+    temperatures = [temperature for _, temperature in readings if temperature is not None]
     if temperatures:
         section["temperature"] = number(statistics.median(temperatures))
     return section
@@ -146,7 +142,7 @@ def load(root):
         return {}
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise LibraryError(f"Could not read {path}: {exc}") from exc
-    return {name: section for name, section in library.items() if isinstance(section, dict)}
+    return library
 
 
 def dumps(library):
@@ -192,19 +188,18 @@ def update(root, skip=(), force=(), problems=None):
     root = Path(root)
     library = load(root)
     changed = False
-    for directory in sorted(root.iterdir()) if root.is_dir() else []:
+    for directory in sorted(root.iterdir()):
         name = directory.name
-        if name in skip or kind(name) is None or not directory.is_dir():
+        if name in skip or kind(name) is None:
             continue
         try:
             observed = changed_at(directory)
             known = library.get(name)
             if known is not None and name not in force:
-                updated = known.get("updated")
-                if not isinstance(updated, datetime) or updated.tzinfo is None:
+                if "updated" not in known:
                     library[name], changed = {**known, "updated": observed}, True
                     continue
-                if observed <= updated:
+                if observed <= known["updated"]:
                     continue
             section = describe(directory)
         except (OSError, ValueError) as exc:
@@ -219,9 +214,7 @@ def update(root, skip=(), force=(), problems=None):
 
 
 def _distance(first, second):
-    if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in (first, second)):
-        return math.inf
-    return abs(first - second)
+    return math.inf if first is None or second is None else abs(first - second)
 
 
 def find(root, library, kind_name, light):

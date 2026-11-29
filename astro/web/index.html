@@ -643,7 +643,7 @@ function settingDefaults(tab) {
 
 function fillSetting(id, tab, key, value) {
   const labels = cameraChoices?.[key] || [];
-  const unset = value === null || value === undefined || value === "";
+  const unset = value === null || value === "";
   // Without the camera's list, or for a setting it lacks, the configured value is the only choice
   const options = (unset || labels.includes(value) ? labels : [value, ...labels]).map((label) => new Option(label, label));
   // Focus and center can leave a setting as the camera has it, while a series needs every one
