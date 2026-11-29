@@ -150,6 +150,18 @@ class FindTests(LibraryCase):
         self.assertIsNone(find({**DARK, "shutter": "30"}))
         self.assertIsNone(find({**DARK, "camera": "Canon EOS 20D"}))
 
+    def test_settings_unknown_on_either_side_match_nothing(self):
+        entries = {}
+        manual = {"camera": "Canon EOS 600D", "aperture": 5}
+        self.add(entries, "20261101-1800-flat", manual)
+        self.add(entries, "20261102-1800-flat", FLAT)
+        self.add(entries, "20261103-2200-dark", {"camera": "Canon EOS 600D", "iso": 800})
+        # Two lenses that record no model or focal length would otherwise pass for one
+        self.assertIsNone(library.find(self.root, entries, "flat", manual))
+        self.assertIsNone(library.find(self.root, entries, "flat", {**FLAT, "scope": None}))
+        self.assertIsNone(library.find(self.root, entries, "dark", {"camera": "Canon EOS 600D", "iso": 800}))
+        self.assertEqual(library.find(self.root, entries, "flat", FLAT), "20261102-1800-flat")
+
     def test_flats_match_the_optics_whatever_the_iso_and_shutter_and_the_newest_wins(self):
         entries = {}
         self.add(entries, "20261101-1800-flat", {**FLAT, "iso": 100, "shutter": "1/50"})

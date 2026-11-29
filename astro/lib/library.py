@@ -197,14 +197,17 @@ def find(root, library, kind_name, light):
 
     Darks need the same camera, ISO and shutter speed, and the closest temperature wins, then the newest.
     Flats need the same camera, lens, focal length and aperture, and the newest wins.
+    Every one of those must be known on both sides: two lenses that record no model would otherwise pass for one.
     """
     keys = DARK_KEYS if kind_name == "dark" else FLAT_KEYS
+    value = lambda section, key: seconds(section.get(key)) if key == "shutter" else section.get(key)
+    if any(value(light, key) is None for key in keys):
+        return None
     matches = []
     for name, section in library.items():
         if kind(name) != kind_name or not master_path(root, name).is_file():
             continue
-        if any((seconds(section.get(key)) != seconds(light.get(key))) if key == "shutter"
-               else section.get(key) != light.get(key) for key in keys):
+        if any(value(section, key) != value(light, key) for key in keys):
             continue
         distance = _distance(section.get("temperature"), light.get("temperature")) if kind_name == "dark" else 0
         # Names start with the date and time, so the greatest name is the newest series

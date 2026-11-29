@@ -423,7 +423,10 @@ frames are added. The library then picks, among the series with a master:
   sensor temperature to the lights, then the newest;
 - the newest flats taken with the same camera, lens, focal length and aperture.
 
-When none suits the lights, the stack is made without them, and says so.
+Each of those must be recorded in both: a manual lens records no model, focal
+length or aperture, so the library picks no flats for it; choose its flat
+series instead. When none suits the lights, the stack is made without them,
+and says so.
 
 The library is `library.toml` in the directory the server runs in, with a
 section per series directory describing its frames from their EXIF data:

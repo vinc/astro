@@ -874,6 +874,8 @@ const handlers = {
     } else if (event.error) {
       showCalibrated();
       $("calibrated-title").textContent = `Stacking failed: ${event.error}`;
+      // An older stack's image would read as this one's
+      $("calibrated-view").hidden = true;
       showFailure(event);
     }
   },

@@ -93,6 +93,8 @@ class Hub:
                 if not self.send_logs:
                     return
             elif kind not in TRANSIENT:
+                # Replayed in the order they last happened, so a failed stack comes after the older stack it follows
+                self.latest.pop(kind, None)
                 self.latest[kind] = event
             for client in self.clients:
                 try:
@@ -829,6 +831,24 @@ class App:
         except (OSError, ValueError) as exc:
             self.hub.log(f"Could not add {name} to {library.NAME}: {error_text(exc)}")
 
+    def convert_series(self, series, progress):
+        """Convert the RAW files without a FITS frame in each (name, kind) series, refusing one left with no frame."""
+        # Series captured outside the server only have their RAW files
+        raw = [path for name, _ in series for path in self.unconverted(name)]
+        if raw:
+            self.hub.log(f"Converting {len(raw)} RAW files to FITS")
+        for index, path in enumerate(raw):
+            progress("Converting", index, len(raw))
+            try:
+                self.convert_raw(path)
+            except Exception as exc:
+                self.hub.log(f"Could not convert {path.name}, leaving it out: {error_text(exc)}")
+        if raw:
+            progress("Converting", len(raw), len(raw))
+        for name, kind in series:
+            if not self.series_frames(name, kind):
+                raise ValueError(f"No usable frames in {name}")
+
     def calibration_master(self, name, kind, progress=stack.no_progress):
         """Return the master of a dark or flat series, combining its frames first when they are newer."""
         # A series that just ended and a calibrated stack may both want the same master
@@ -867,26 +887,12 @@ class App:
             self.hub.publish("stack_progress", directory=lights, stage=stage, done=done, total=total,
                              elapsed=round(now - start, 1))
 
-        # Series captured outside the server only have their RAW files
-        series = [(lights, "light")] + [(name, kind) for name, kind in ((darks, "dark"), (flats, "flat"))
-                                        if name not in CALIBRATION_CHOICES]
-        raw = [path for name, _ in series for path in self.unconverted(name)]
-        if raw:
-            self.hub.log(f"Converting {len(raw)} RAW files to FITS")
-        for index, path in enumerate(raw):
-            progress("Converting", index, len(raw))
-            try:
-                self.convert_raw(path)
-            except Exception as exc:
-                self.hub.log(f"Could not convert {path.name}, leaving it out: {error_text(exc)}")
-        if raw:
-            progress("Converting", len(raw), len(raw))
-        for name, kind in series:
-            if not self.series_frames(name, kind):
-                raise ValueError(f"No usable frames in {name}")
+        self.convert_series([(lights, "light")] + [(name, kind) for name, kind in ((darks, "dark"), (flats, "flat"))
+                                                   if name not in CALIBRATION_CHOICES], progress)
 
         # The library picks the masters that suit the lights, and none when it has none
-        chosen = {"dark": darks, "flat": flats}
+        requested = {"dark": darks, "flat": flats}
+        chosen = dict(requested)
         unmatched = []
         if "library" in chosen.values():
             entries = self.read_library()
@@ -900,6 +906,9 @@ class App:
                         self.hub.log(f"No {kind} in the library suits {lights}, so it is stacked without one")
                     else:
                         self.hub.log(f"Using the master {kind} of {match} from the library")
+            # RAW files added to a series the library picked are converted too, so its master is combined again
+            self.convert_series([(chosen[kind], kind) for kind in chosen
+                                 if requested[kind] == "library" and chosen[kind] != "none"], progress)
         calibration = [text for text in (
             None if chosen["dark"] == "none" else f"darks from {chosen['dark']}",
             None if chosen["flat"] == "none" else f"flats from {chosen['flat']}",

@@ -14,7 +14,7 @@ from astro.lib.livestack import LiveStack
 from tests.test_livestack import sky
 
 HEADER = {"INSTRUME": "Canon EOS 600D", "ISO": 800, "EXPTIME": 5.0, "BLACKLVL": 100.0, "WHITELEV": 16000,
-          "BAYERPAT": "RGGB"}
+          "BAYERPAT": "RGGB", "OBJECTIV": "EF-S18-55mm f/3.5-5.6", "FOCALLEN": 18.0, "FNUMBER": 4.0}
 
 
 def raw_frame(directory, name, dx=0.0, dy=0.0, seed=0, iso=800, dark=False, temperature=None):

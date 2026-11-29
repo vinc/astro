@@ -204,6 +204,14 @@ class ServerTests(ServerCase):
             self.post("/api/stop")
             self.app.jobs.join(timeout=30)
 
+    def test_events_are_replayed_in_the_order_they_last_happened(self):
+        hub = server.Hub()
+        hub.publish("stacking", name="stacking")
+        hub.publish("calibrated", file="old-stack.fit")
+        hub.publish("stacking", name=None, failed="stacking", error="No usable frames")
+        _, backlog = hub.subscribe()
+        self.assertEqual([event["type"] for event in backlog], ["calibrated", "stacking"])
+
     def test_events_stream_replays_the_latest_state(self):
         self.app.hub.send_logs = True
         self.app.hub.publish("status", camera="Canon EOS 600D", battery="75%", busy=False)
@@ -629,7 +637,8 @@ class CalibratedStackTests(ServerCase):
             flat = self.root / "20261127-2140-flat" / f"flat{index}.fit"
             image = np.random.default_rng(index).normal(8000, 20, (240, 320)).astype(np.float32)
             fits.writeto(flat, image, fits.Header({"INSTRUME": "Canon EOS 600D", "ISO": 800, "BLACKLVL": 100.0,
-                                                   "WHITELEV": 16000}))
+                                                   "WHITELEV": 16000, "OBJECTIV": "EF-S18-55mm f/3.5-5.6",
+                                                   "FOCALLEN": 18.0, "FNUMBER": 4.0}))
 
     def stack(self, **body):
         status, result = self.post("/api/stack/start", {"lights": "20261127-2100-light", **body})
@@ -665,8 +674,27 @@ class CalibratedStackTests(ServerCase):
         self.assertTrue(header["DARKCOR"] and header["FLATCOR"])
         self.assertIn("Master dark 20261127-2130-dark/dark.fit", str(header["HISTORY"]))
         sections = library.load(self.root)
-        self.assertEqual(sections["20261127-2130-dark"], {"camera": "Canon EOS 600D", "shutter": "5", "iso": 800})
+        self.assertEqual(sections["20261127-2130-dark"], {"camera": "Canon EOS 600D", "scope": "EF-S18-55mm f/3.5-5.6",
+                                                          "focal": 18, "shutter": "5", "aperture": 4, "iso": 800})
         self.assertIn("20261127-2100-light", sections)
+
+    def test_raw_files_added_to_a_series_the_library_picks_are_converted(self):
+        from tests.test_calibration import raw_frame
+        darks = self.root / "20261127-2130-dark"
+        self.stack(darks="20261127-2130-dark")
+        os.utime(darks / "dark.fit", (1, 1))
+        (darks / "dark3.CR2").write_text("raw")
+        converted = []
+
+        def fake_convert(path, tz):
+            converted.append(path.name)
+            return raw_frame(path.parent, f"{path.stem}.fit", seed=3, dark=True)
+
+        with patch.object(convert, "convert", side_effect=fake_convert):
+            self.stack()
+        self.assertEqual(converted, ["dark3.CR2"])
+        self.assertEqual(self.latest("calibrated")["darks"], "20261127-2130-dark")
+        self.assertEqual(fits.getheader(darks / "dark.fit")["NDARKS"], 4)
 
     def test_a_master_is_combined_again_once_its_frames_are_newer(self):
         from tests.test_calibration import raw_frame
