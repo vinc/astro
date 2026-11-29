@@ -657,9 +657,7 @@ class App:
                            on_frame=lambda path: self.frame_captured(path, directory, kind))
         finally:
             self.capturing = None
-            if directory.is_dir():
-                self.record_series(directory.name)
-            # Once its frames are processed, the series' stack is saved
+            # Once its frames are processed, the series' stack and master are saved and it is described in the library
             self.processing.put((directory,))
 
     def frame_captured(self, path, directory, kind):
@@ -688,6 +686,9 @@ class App:
             if len(item) == 1:
                 self.save_stack(item[0])
                 self.series_master(item[0])
+                # Last, once nothing else writes into the series, so its time in the library is the final one
+                if item[0].is_dir():
+                    self.record_series(item[0].name)
                 continue
             path, directory, kind, row = item
             try:

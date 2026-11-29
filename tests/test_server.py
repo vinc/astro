@@ -465,7 +465,10 @@ class CaptureServerTests(ServerCase):
         exif = {"Image Model": "Canon EOS 600D", "EXIF ExposureTime": "5", "EXIF ISOSpeedRatings": "1600"}
         with patch.object(library, "read_tags", return_value=exif):
             directory = self.run_series(frames=2)
-        self.assertEqual(library.load(self.app.root)[directory.name],
+        section = self.wait_for(lambda: library.load(self.app.root).get(directory.name))
+        # Described once its frames are converted and its live stack saved, so its time is the final one
+        self.assertEqual(section.pop("updated"), library.changed_at(directory))
+        self.assertEqual(section,
                          {"camera": "Canon EOS 600D", "shutter": "5", "iso": 1600})
 
     def test_a_dark_series_keeps_its_master_once_it_ends(self):
@@ -685,6 +688,7 @@ class CalibratedStackTests(ServerCase):
         self.assertTrue(header["DARKCOR"] and header["FLATCOR"])
         self.assertIn("Master dark 20261127-2130-dark/dark.fit", str(header["HISTORY"]))
         sections = library.load(self.root)
+        sections["20261127-2130-dark"].pop("updated")
         self.assertEqual(sections["20261127-2130-dark"], {"camera": "Canon EOS 600D", "scope": "EF-S18-55mm f/3.5-5.6",
                                                           "focal": 18, "shutter": "5", "aperture": 4, "iso": 800})
         self.assertIn("20261127-2100-light", sections)

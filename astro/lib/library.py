@@ -4,6 +4,7 @@ A series directory is named <date>-<time>-<kind>, and its section in library.tom
 exposure settings of its frames. A dark or flat series that holds a master, dark.fit or flat.fit, can calibrate the
 lights of later sessions taken with the same settings.
 """
+from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 import json
 import math
@@ -17,10 +18,9 @@ from astropy.io import fits
 from astro.convert import camera_temperature, exif_value, read_tags
 
 NAME = "library.toml"
-# The fingerprint of each series' frames when it was last described, which tells when to describe it again
-STATE = ".library.json"
 # Series directories as capture names them, with a number added for a second series in the same minute
 SERIES = re.compile(r"\d{8}-\d{4}-(light|dark|flat)(-\d+)?")
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # The master a dark or flat series keeps, beside its frames
 MASTERS = {"dark": "dark.fit", "flat": "flat.fit"}
 # A dark only calibrates lights taken with the same sensor settings, and a flat lights taken through the same optics
@@ -130,20 +130,11 @@ def _fits_reading(header):
     }, header.get("CCD-TEMP")
 
 
-def fingerprint(directory):
-    """Name, size and time of each frame of a series, which change whenever a frame is added, removed or converted."""
-    frames = [path for path in Path(directory).iterdir()
-              if path.suffix.lower() == ".cr2" or is_frame(path)]
-    return sorted([path.name, (stat := path.stat()).st_size, stat.st_mtime_ns] for path in frames)
-
-
-def load_state(root):
-    """Return the fingerprint of each series as it was when last described, kept beside library.toml."""
-    try:
-        state = json.loads((Path(root) / STATE).read_text())
-    except (OSError, ValueError):
-        return {}
-    return state if isinstance(state, dict) else {}
+def changed_at(directory):
+    """Return when a series' frames last changed, to the microsecond: adding, removing or converting a frame
+    changes its directory."""
+    microseconds = Path(directory).stat().st_mtime_ns // 1000
+    return (EPOCH + timedelta(microseconds=microseconds)).astimezone()
 
 
 def load(root):
@@ -165,7 +156,13 @@ def dumps(library):
         lines.append(f"[{name}]")
         for key, value in library[name].items():
             # A JSON string is a valid TOML basic string
-            text = json.dumps(value, ensure_ascii=False) if isinstance(value, str) else repr(value)
+            if isinstance(value, str):
+                text = json.dumps(value, ensure_ascii=False)
+            elif isinstance(value, datetime):
+                # A TOML offset date-time, read back as the same datetime
+                text = value.isoformat()
+            else:
+                text = repr(value)
             lines.append(f"{key} = {text}")
         lines.append("")
     return "\n".join(lines)
@@ -186,43 +183,38 @@ def record(root, name, skip=()):
 def update(root, skip=(), force=(), problems=None):
     """Describe each series that has frames but no section yet, or whose frames changed, and return the library.
 
-    Each series' frames are fingerprinted just before it is described, so frames added meanwhile change the
-    fingerprint, and the series is described again next time. A section without a fingerprint, as one written by
-    hand, is kept until its frames change. A series named in force is described again regardless, and one named
+    Each section records in updated when its series' frames last changed, as read just before describing them,
+    so frames added meanwhile make the series look changed next time. A section without updated, as one written
+    by hand, is kept as it is and given one. A series named in force is described again regardless, and one named
     in skip, still being captured, waits until it ends. A series that cannot be read is left as it was, and
     reported in problems as (name, message), so the others still count.
     """
     root = Path(root)
     library = load(root)
-    state = load_state(root)
-    changed = recorded = False
+    changed = False
     for directory in sorted(root.iterdir()) if root.is_dir() else []:
         name = directory.name
         if name in skip or kind(name) is None or not directory.is_dir():
             continue
         try:
-            observed = fingerprint(directory)
-            if name in library and name not in force:
-                if name not in state:
-                    state[name], recorded = observed, True
-                if state[name] == observed:
+            observed = changed_at(directory)
+            known = library.get(name)
+            if known is not None and name not in force:
+                updated = known.get("updated")
+                if not isinstance(updated, datetime) or updated.tzinfo is None:
+                    library[name], changed = {**known, "updated": observed}, True
+                    continue
+                if observed <= updated:
                     continue
             section = describe(directory)
         except (OSError, ValueError) as exc:
             if problems is not None:
                 problems.append((name, str(exc)))
             continue
-        if section is None:
-            continue
-        state[name], recorded = observed, True
-        if library.get(name) != section:
-            library[name], changed = section, True
+        if section is not None:
+            library[name], changed = {**section, "updated": observed}, True
     if changed:
         save(root, library)
-    if changed or recorded:
-        temporary = root / f"{STATE}.tmp"
-        temporary.write_text(json.dumps(state, indent=1, sort_keys=True))
-        temporary.replace(root / STATE)
     return library
 
 

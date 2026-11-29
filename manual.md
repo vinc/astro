@@ -440,13 +440,14 @@ shutter = "1/500"
 aperture = 5
 iso = 800
 temperature = 18
+updated = 2026-11-28T00:42:10.512301+01:00
 ```
 
 The server adds a section when a series ends, and for any series directory
-that lacks one, such as those taken with `capture`. A series whose frames
-change afterwards is described again, replacing its section; a section edited
-by hand is kept until then. The hidden `.library.json` beside it records the
-frames each section was described from. The temperature is the
+that lacks one, such as those taken with `capture`. `updated` is when the
+series directory last changed as it was described. A series whose directory
+changes afterwards, as frames are added, removed or converted, is described
+again, replacing its section; a section edited by hand is kept until then. The temperature is the
 median sensor temperature of the frames, when the camera records it.
 
 `--host ADDRESS`
@@ -471,6 +472,5 @@ Configuration: `[server]`, `[focus]`, `[center]`, `[capture]`, `[stack]`,
 | `~/.cache/astro` | Cached forecasts and ephemerides |
 | `<image>.new` | Saved plate solution of an image, reused by later commands |
 | `library.toml` | Library of the series in the server's directory |
-| `.library.json` | Frames each section of `library.toml` was described from |
 | `<directory>/dark.fit`, `<directory>/flat.fit` | Master dark or flat of a series, used by the server's Stack tab |
 | `<directory>/alignment.json` | Frame alignment saved by the server's live stack, reused by `stack` |

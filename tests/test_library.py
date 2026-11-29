@@ -123,7 +123,7 @@ class FileTests(LibraryCase):
             entries = library.update(self.root)
         # A series without frames yet waits for them
         self.assertEqual(sorted(entries), ["20261127-2130-flat", "20261127-2200-light"])
-        self.assertEqual(entries["20261127-2130-flat"], {"camera": "edited by hand"})
+        self.assertEqual(entries["20261127-2130-flat"]["camera"], "edited by hand")
         self.assertEqual(library.load(self.root), entries)
 
     def test_a_series_whose_frames_changed_is_described_again(self):
@@ -183,9 +183,11 @@ class FileTests(LibraryCase):
         directory = self.series("20261127-2350-dark", raws=1)
         library.save(self.root, {"20261127-2350-dark": {"camera": "edited by hand"}})
         with patch.object(library, "read_tags", side_effect=AssertionError("read again")):
-            self.assertEqual(library.update(self.root)["20261127-2350-dark"], {"camera": "edited by hand"})
-            library.save(self.root, {"20261127-2350-dark": {"camera": "edited again"}})
-            self.assertEqual(library.update(self.root)["20261127-2350-dark"], {"camera": "edited again"})
+            section = library.update(self.root)["20261127-2350-dark"]
+            # A section without a time is kept, and given the time its frames last changed
+            self.assertEqual(section, {"camera": "edited by hand", "updated": library.changed_at(directory)})
+            library.save(self.root, {"20261127-2350-dark": {**section, "camera": "edited again"}})
+            self.assertEqual(library.update(self.root)["20261127-2350-dark"]["camera"], "edited again")
         (directory / "IMG_0001.CR2").write_text("raw")
         with patch.object(library, "read_tags", return_value=tags()):
             self.assertEqual(library.update(self.root)["20261127-2350-dark"]["camera"], "Canon EOS 600D")
