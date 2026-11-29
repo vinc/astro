@@ -156,22 +156,19 @@ def save(root, library):
     temporary.replace(path)
 
 
-def record(root, name):
-    """Describe one series again from its frames and save its section, as when the series ends."""
-    library = load(root)
-    section = describe(Path(root) / name)
-    if section is not None and library.get(name) != section:
-        library[name] = section
-        save(root, library)
-    return library
+def record(root, name, skip=()):
+    """Describe one series again from its frames, as when the series ends, and any other that changed."""
+    return update(root, skip=skip, force=(name,))
 
 
-def update(root, skip=()):
+def update(root, skip=(), force=()):
     """Describe each series directory that has frames but no section yet, or whose frames changed, and return the library.
 
     Adding, removing or converting a frame changes its directory, so a series whose directory changed after
     library.toml was last written is described again, keeping the temperature that picks its darks current.
-    A series named in skip, still being captured, waits until it ends.
+    Every write goes through here, so library.toml is only written once every series that changed is described
+    again, and its time tells which series changed since. A series named in force is described again regardless,
+    and one named in skip, still being captured, waits until it ends.
     """
     root = Path(root)
     library = load(root)
@@ -181,7 +178,8 @@ def update(root, skip=()):
     for directory in sorted(root.iterdir()) if root.is_dir() else []:
         if directory.name in skip or kind(directory.name) is None or not directory.is_dir():
             continue
-        if directory.name in library and written is not None and directory.stat().st_mtime_ns <= written:
+        fresh = written is not None and directory.stat().st_mtime_ns <= written
+        if directory.name in library and fresh and directory.name not in force:
             continue
         section = describe(directory)
         if section is not None and library.get(directory.name) != section:

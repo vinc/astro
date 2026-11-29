@@ -132,6 +132,23 @@ class FileTests(LibraryCase):
         self.assertEqual(entries["20261127-2350-dark"]["temperature"], 28)
         self.assertEqual(library.load(self.root), entries)
 
+    def test_recording_a_new_series_does_not_hide_a_change_to_another(self):
+        darks = self.series("20261127-2350-dark", raws=1)
+        with patch.object(library, "read_tags", return_value=tags(temperature="10 C")):
+            library.update(self.root)
+        # Frames are added to the darks, then a light series ends and is recorded
+        (darks / "IMG_0001.CR2").write_text("raw")
+        written = (self.root / library.NAME).stat().st_mtime_ns
+        # Just after the last write, as the clock may not have moved on in between
+        os.utime(darks, ns=(written + 1, written + 1))
+        self.series("20261128-2200-light", raws=1)
+        with patch.object(library, "read_tags", return_value=tags(temperature="28 C")):
+            library.record(self.root, "20261128-2200-light")
+        with patch.object(library, "read_tags", side_effect=AssertionError("read again")):
+            entries = library.update(self.root)
+        self.assertEqual(entries["20261127-2350-dark"]["temperature"], 28)
+        self.assertIn("20261128-2200-light", entries)
+
     def test_a_series_that_ends_is_described_again(self):
         self.series("20261127-2350-dark")
         library.save(self.root, {"20261127-2350-dark": {"temperature": 30}})
