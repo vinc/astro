@@ -30,11 +30,11 @@ from astro.capture import (
     CAMERA_SETTINGS, DEFAULTS as CAPTURE_DEFAULTS, KINDS, TARGETS, capture_series, series_directory,
 )
 from astro.lib.camera import capture, display_limits, live_preview, move_focus, read_image, stack_display_limits
-from astro.lib.catalog import AmbiguousObject
+from astro.lib.catalog import AmbiguousObject, resolve
 from astro.lib.config import (
     SOLVE, add_observer_arguments, camera_profile, camera_timezone, command_settings, observer_location, solve_scale,
 )
-from astro.locate import PlateSolveError, solve_image
+from astro.locate import PlateSolveError, get_ephemerides, solve_image
 from astro.lib.gphoto import ENGLISH, FOCUS_STEPS, camera_lock, choice_label, parse_config
 from astro.lib import library
 from astro.lib.livestack import LiveStack
@@ -325,6 +325,25 @@ def preview_file(path):
     """Return a saved PNG, gray or color, small enough for a browser."""
     output = io.BytesIO()
     mpimage.imsave(output, np.clip(shrink(mpimage.imread(path)), 0, 1), format="png")
+    return output.getvalue()
+
+
+def locate_png(pixels, x, y, title):
+    """Return a close-up of an image around a target, circled, as a PNG."""
+    height, width = pixels.shape[:2]
+    # A sixth of the image either way shows the target among enough stars to recognise the field
+    radius = max(min(width, height) // 6, 20)
+    x0, x1 = max(0, int(x) - radius), min(width, int(x) + radius)
+    y0, y1 = max(0, int(y) - radius), min(height, int(y) + radius)
+    figure = Figure(figsize=(8, 8 * (y1 - y0) / (x1 - x0)), facecolor="black")
+    axes = figure.add_axes((0, 0, 1, 0.92))
+    axes.imshow(pixels[y0:y1, x0:x1], origin="lower", extent=(x0 - 0.5, x1 - 0.5, y0 - 0.5, y1 - 0.5),
+                interpolation="nearest")
+    axes.scatter([x], [y], s=600, facecolors="none", edgecolors="#e06c6c", linewidths=2)
+    axes.set_axis_off()
+    figure.suptitle(title, color="white")
+    output = io.BytesIO()
+    figure.savefig(output, format="png", dpi=100, facecolor="black")
     return output.getvalue()
 
 
@@ -994,7 +1013,18 @@ class App:
             section = self.read_library().get(name, {})
         except ValueError as exc:
             raise RequestError(str(exc), 500) from exc
-        return {**self.series_summary(name, section), "frame_names": [path.name for path in self.frame_files(name)]}
+        return {**self.series_summary(name, section), "frame_names": [path.name for path in self.frame_files(name)],
+                "chart": self.chart_state(name)}
+
+    def chart_state(self, name):
+        """Tell whether a light series' chart is current, missing or older than its image, or None for another kind."""
+        if library.kind(name) != "light" or not self.frame_files(name):
+            return None
+        chart_file = self.root / name / f"{name}-chart.png"
+        if not chart_file.exists():
+            return "missing"
+        # A new stack is a better image to chart than the frame or stack the chart was drawn from
+        return "current" if chart_file.stat().st_mtime >= self.chart_source(name).stat().st_mtime else "stale"
 
     def frame_files(self, name):
         """Return a series' exposures: its RAW files, and its FITS frames without one."""
@@ -1053,13 +1083,17 @@ class App:
             raise RequestError(f"No frames in {name} yet")
         return frames[len(frames) // 2]
 
+    def solved_image(self, name, temporary):
+        """Plate-solve the image a series is charted from, and return it with its solved copy."""
+        source = self.chart_source(name)
+        # The solution is kept beside the image, so it is only solved once
+        return source, solve_image(source, temporary, self.timezone, *self.scale, keep_solution=True, camera=self.camera)
+
     def chart_series(self, name):
         """Plate-solve a series and draw where it lies in the sky, over the star chart, as <series>-chart.png."""
-        source = self.chart_source(name)
-        self.hub.log(f"Plate-solving {source.name} to chart {name}")
+        self.hub.log(f"Plate-solving {self.chart_source(name).name} to chart {name}")
         with tempfile.TemporaryDirectory(prefix="astro-chart-") as temporary:
-            # The solution is kept beside the image, so the next chart of it does not solve again
-            solved = solve_image(source, temporary, self.timezone, *self.scale, keep_solution=True, camera=self.camera)
+            source, solved = self.solved_image(name, temporary)
             header = fits.getheader(solved)
             image = chart.render_image(source, solved)
         time = Time(header["DATE-AVG"], format="isot", scale="utc")
@@ -1069,6 +1103,50 @@ class App:
                          title=f"{name}\n{chart.local_time(time, self.timezone)}")
         self.hub.log(f"Saved {output.name} in {name}")
         self.hub.publish("chart", series=name, file=output.name)
+
+    def locate(self, body):
+        """Tell whether a star, deep-sky object or Solar System body is in a charted light series, and show it."""
+        name, query = body.get("series"), body.get("query")
+        if not isinstance(name, str) or library.kind(name) != "light":
+            raise RequestError("Choose a light series")
+        if not isinstance(query, str) or not query.strip():
+            raise RequestError("Name a star, deep-sky object or Solar System body")
+        query = query.strip()
+        if self.library_entry(name)["chart"] != "current":
+            raise RequestError(f"{name} is located from its chart, which is not drawn yet")
+        with tempfile.TemporaryDirectory(prefix="astro-locate-") as temporary:
+            source, solved = self.solved_image(name, temporary)
+            header = fits.getheader(solved)
+            pixels, wcs = chart.render_image(source, solved)
+        time = Time(header["DATE-AVG"], format="isot", scale="utc")
+        target, ra, dec = self.target_position(query, time)
+        outline = chart.footprint(header)
+        if not chart.contains(header, outline, ra, dec):
+            center = chart.chart_center([outline])
+            away = float(chart.separation(np.array([ra]), np.array([dec]), center)[0])
+            return {"inside": False, "name": target, "away": round(away, 1)}
+        x, y = (float(value) for value in wcs.world_to_pixel_values(ra, dec))
+        image = self.images.put("locate", locate_png(pixels, x, y, f"{target}\n{chart.local_time(time, self.timezone)}"))
+        return {"inside": True, "name": target, "x": round(x), "y": round(y), "image": image}
+
+    def target_position(self, query, time):
+        """Return a target's name, RA and Dec at a time, from the catalogs or else from Horizons."""
+        try:
+            fixed = resolve(query)
+        except AmbiguousObject as exc:
+            raise RequestError(str(exc)) from exc
+        except SystemExit as exc:
+            raise RequestError(str(exc), 500) from exc
+        if fixed is not None:
+            return fixed.label, fixed.ra, fixed.dec
+        if self.observer is None:
+            raise RequestError(f"{query} is not a star or deep-sky object, and Solar System bodies need the observer "
+                               "position in config.toml")
+        try:
+            result = get_ephemerides(query, self.observer, [time.jd])
+        except Exception as exc:
+            raise RequestError(f"Could not find {query}: {error_text(exc)}", 502) from exc
+        return str(result["targetname"][0]), float(result["RA"][0]), float(result["DEC"][0])
 
     # Weather and visible bodies
 
@@ -1269,6 +1347,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/stop": self.app.stop,
             "/api/camera/refresh": self.app.refresh_camera,
             "/api/library/chart": self.app.chart_start,
+            "/api/library/locate": self.app.locate,
         }
         route = routes.get(urlsplit(self.path).path)
         try:

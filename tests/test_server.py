@@ -1113,6 +1113,63 @@ class LibraryTabTests(ServerCase):
                                                 "file": "20261127-2200-light-chart.png"})
         self.assertIn("20261127-2200-light-chart.png", self.get_json("/api/library/20261127-2200-light")[1]["images"])
 
+    def chart_with(self, header):
+        """Draw a chart from a stub plate solution with this header, as the chart of the lights' middle frame."""
+        def solve(path, directory, timezone, scale_low, scale_high, keep_solution, camera):
+            solved = Path(directory) / "solved.new"
+            fits.writeto(solved, np.zeros((header["NAXIS2"], header["NAXIS1"]), dtype=np.float32), header,
+                         overwrite=True)
+            return solved
+
+        from astropy.wcs import WCS
+        pixels = np.zeros((header["NAXIS2"], header["NAXIS1"], 4), dtype=np.float32)
+        return (patch.object(server, "solve_image", side_effect=solve),
+                patch.object(server.chart, "render_image", return_value=(pixels, WCS(header).celestial)),
+                patch.object(server.chart, "draw_chart",
+                             side_effect=lambda outlines, output, **options: Path(output).write_bytes(b"chart")))
+
+    def test_a_chart_is_missing_current_or_older_than_its_image(self):
+        self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["chart"], "missing")
+        self.assertIsNone(self.get_json("/api/library/20261128-0130-dark")[1]["chart"])
+        chart_file = self.lights / "20261127-2200-light-chart.png"
+        chart_file.write_bytes(b"chart")
+        self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["chart"], "current")
+        # A stack made after the chart is a better image to chart
+        fits.writeto(self.lights / "20261127-2200-light-stack.fit", np.zeros((4, 4)))
+        os.utime(chart_file, (1, 1))
+        self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["chart"], "stale")
+
+    def test_a_target_is_located_in_a_charted_series(self):
+        from tests.test_chart import make_header
+        header = make_header(ra=10.7, dec=41.3, size=(400, 300))
+        header["DATE-AVG"] = "2026-11-27T21:00:00.000"
+        solve, render, draw = self.chart_with(header)
+        status, result = self.post("/api/library/locate", {"series": "20261127-2200-light", "query": "M31"})
+        self.assertEqual(status, 400)
+        self.assertIn("not drawn yet", result["error"])
+        with solve, render, draw:
+            self.post("/api/library/chart", {"series": "20261127-2200-light"})
+            self.app.charting.join(timeout=60)
+            target = type("Target", (), {"label": "M31 (Andromeda Galaxy)", "ra": 10.7, "dec": 41.3})
+            with patch.object(server, "resolve", return_value=target):
+                status, result = self.post("/api/library/locate", {"series": "20261127-2200-light", "query": "M31"})
+            self.assertEqual(status, 200, result)
+            self.assertEqual((result["inside"], result["name"]), (True, "M31 (Andromeda Galaxy)"))
+            # At the middle of the 400 by 300 image, counting pixels from 0
+            self.assertAlmostEqual(result["x"], 199.5, delta=1)
+            self.assertAlmostEqual(result["y"], 149.5, delta=1)
+            _, kind, image = self.get(result["image"])
+            self.assertTrue(image.startswith(b"\x89PNG"))
+            # A Solar System body is found from Horizons, for the time of the series
+            ephemerides = {"targetname": ["Jupiter (599)"], "RA": [120.0], "DEC": [20.0]}
+            with patch.object(server, "resolve", return_value=None), \
+                    patch.object(server, "get_ephemerides", return_value=ephemerides) as horizons:
+                status, result = self.post("/api/library/locate", {"series": "20261127-2200-light", "query": "jupiter"})
+            self.assertEqual(status, 200, result)
+            self.assertEqual((result["inside"], result["name"]), (False, "Jupiter (599)"))
+            self.assertGreater(result["away"], 50)
+            self.assertAlmostEqual(horizons.call_args.args[2][0], 2461372.375)
+
     def test_without_a_stack_the_middle_frame_is_charted_and_failures_are_kept(self):
         with patch.object(server, "solve_image", side_effect=PlateSolveError("No solution")) as solving:
             self.post("/api/library/chart", {"series": "20261127-2200-light"})

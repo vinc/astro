@@ -94,6 +94,13 @@
   .library td.detail { color: var(--muted); white-space: normal; }
   .library .controls { margin-bottom: 8px; }
   .chart-row { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+  .loader {
+    width: 32px; height: 32px; margin: 40px auto; border-radius: 50%;
+    border: 3px solid var(--line); border-top-color: var(--accent); animation: spin 0.8s linear infinite;
+  }
+  .view .waiting { display: flex; flex-direction: column; align-items: center; color: var(--muted); padding-bottom: 32px; }
+  .view .waiting .loader { margin-bottom: 12px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
   .split { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; align-items: start; }
   @media (max-width: 800px) { .split { grid-template-columns: minmax(0, 1fr); } }
   /* Before any frame, the latest frame's view takes the whole width */
@@ -342,12 +349,15 @@
         <h2 class="subhead" id="library-result-heading"></h2>
         <div class="view" id="library-result"></div>
         <div id="library-field">
-          <h2 class="subhead">Field</h2>
+          <h2 class="subhead">Chart</h2>
+          <div class="view" id="library-chart"></div>
+          <h2 class="subhead">Locate</h2>
           <div class="chart-row">
-            <button class="action primary" id="chart-start">Chart</button>
-            <span class="report" id="chart-status"></span>
+            <input id="locate-query" class="wide" placeholder="M31, Vega, Jupiter, Vesta" autocapitalize="off">
+            <button class="action primary" id="locate-start">Locate</button>
           </div>
-          <div class="view" id="library-chart"><div class="empty">Chart the series to see where it lies in the sky.</div></div>
+          <div class="report" id="locate-result"></div>
+          <div class="view" id="locate-view" hidden></div>
         </div>
         <h2 class="subhead">Frames</h2>
         <div class="split">
@@ -796,6 +806,10 @@ let librarySelected = null;
 // The frame shown of the chosen series, kept when the series is shown again, as after a chart
 let frameShown = null;
 let chartBusy = false;
+// The series whose chart this page asked for, and the charts that failed, which are not tried again until reloading
+let chartFor = null;
+const chartFailed = new Map();
+let chartCurrent = false;
 
 function seriesTime(name) {
   const [, year, month, day, hour, minute] = name.match(/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})/);
@@ -887,7 +901,14 @@ function libraryImage(name, file) {
 }
 
 async function showSeries(name) {
-  if (name !== librarySelected) frameShown = null;
+  const changed = name !== librarySelected;
+  if (changed) {
+    frameShown = null;
+    // Images of the series shown before would pass for this one's until its own arrive
+    for (const id of ["library-result", "library-chart", "frame-preview"]) waiting($(id));
+    $("library-title").textContent = name;
+    $("library-settings").textContent = "";
+  }
   librarySelected = name;
   renderLibrary();
   let entry;
@@ -904,7 +925,7 @@ async function showSeries(name) {
   }
   if (librarySelected !== name) return;
   $("library-detail").hidden = false;
-  $("library-title").textContent = `${name}: ${seriesContents(entry)}`;
+  $("library-title").textContent = name;
   $("library-settings").textContent = settingsText(entry.section, entry.kind);
   // The calibrated stack, else the live stack, or a dark or flat series' master
   const result = [
@@ -914,15 +935,10 @@ async function showSeries(name) {
   $("library-result-heading").hidden = $("library-result").hidden = !result;
   if (result) {
     $("library-result-heading").textContent = result[1];
-    showImage($("library-result"), libraryImage(name, result[0]));
+    loadImage($("library-result"), libraryImage(name, result[0]));
   }
   $("library-field").hidden = entry.kind !== "light";
-  const chartFile = `${name}-chart.png`;
-  if (entry.images.includes(chartFile)) showImage($("library-chart"), libraryImage(name, chartFile));
-  else $("library-chart").replaceChildren(Object.assign(document.createElement("div"),
-    {className: "empty", textContent: "Chart the series to see where it lies in the sky."}));
-  $("chart-start").textContent = entry.images.includes(chartFile) ? "Chart again" : "Chart";
-  updateChartButton();
+  if (entry.kind === "light") showChart(name, entry.chart, changed);
   const rows = entry.frame_names.map((frame, index) => {
     const tr = document.createElement("tr");
     tr.className = frame === frameShown ? "series selected" : "series";
@@ -930,7 +946,7 @@ async function showSeries(name) {
     tr.onclick = () => {
       frameShown = frame;
       $("library-frames").querySelectorAll("tr").forEach((row) => row.classList.toggle("selected", row === tr));
-      showImage($("frame-preview"), libraryImage(name, frame));
+      loadImage($("frame-preview"), libraryImage(name, frame));
     };
     return tr;
   });
@@ -942,8 +958,80 @@ async function showSeries(name) {
   }
 }
 
-function updateChartButton() {
-  $("chart-start").disabled = chartBusy || !librarySelected;
+function waiting(view, text = "") {
+  delete view.dataset.loading;
+  const box = document.createElement("div");
+  box.className = "waiting";
+  const spinner = document.createElement("div");
+  spinner.className = "loader";
+  box.append(spinner);
+  if (text) box.append(text);
+  view.replaceChildren(box);
+}
+
+function message(view, text) {
+  delete view.dataset.loading;
+  view.replaceChildren(Object.assign(document.createElement("div"), {className: "empty", textContent: text}));
+}
+
+// Show an image once loaded, with a spinner meanwhile, unlike showImage, which keeps the previous one for live views
+function loadImage(view, url) {
+  waiting(view);
+  const image = new Image();
+  image.alt = "";
+  image.onclick = () => window.open(image.src, "_blank");
+  // Only the last image asked for shows, so one from a series shown before cannot arrive late in its place
+  view.dataset.loading = url;
+  image.onload = () => { if (view.dataset.loading === url) view.replaceChildren(image); };
+  image.onerror = () => { if (view.dataset.loading === url) message(view, "Could not load the image."); };
+  image.src = url;
+}
+
+// A light series' chart is drawn when it has none, or one older than its image, while a spinner shows
+function showChart(name, state, changed) {
+  chartCurrent = state === "current";
+  if (changed) {
+    $("locate-result").textContent = "";
+    $("locate-view").hidden = true;
+  }
+  updateLocate();
+  if (state === null) message($("library-chart"), "No frames to chart yet.");
+  else if (chartCurrent) loadImage($("library-chart"), libraryImage(name, `${name}-chart.png`));
+  else if (chartFailed.has(name)) message($("library-chart"), `Could not chart ${name}: ${chartFailed.get(name)}`);
+  else if (chartBusy) waiting($("library-chart"), chartFor === name ? "Plate-solving and drawing the chart…" : "Waiting for another chart…");
+  else {
+    chartFor = name;
+    waiting($("library-chart"), "Plate-solving and drawing the chart…");
+    post("/api/library/chart", {series: name});
+  }
+}
+
+function updateLocate() {
+  $("locate-start").disabled = !chartCurrent;
+  $("locate-query").placeholder = chartCurrent ? "M31, Vega, Jupiter, Vesta" : "Once the chart is drawn";
+}
+
+async function locate() {
+  const query = $("locate-query").value.trim();
+  if (!query || !chartCurrent) return;
+  const name = librarySelected;
+  $("locate-start").disabled = true;
+  $("locate-result").textContent = `Looking for ${query}…`;
+  $("locate-view").hidden = false;
+  waiting($("locate-view"));
+  const result = await post("/api/library/locate", {series: name, query});
+  updateLocate();
+  if (librarySelected !== name) return;
+  if (!result || result.error) {
+    $("locate-result").textContent = "";
+    $("locate-view").hidden = true;
+  } else if (result.inside) {
+    $("locate-result").textContent = `${result.name} is in the image, at pixel ${result.x}, ${result.y}.`;
+    loadImage($("locate-view"), result.image);
+  } else {
+    $("locate-result").textContent = `${result.name} is outside the image, ${result.away}° from its middle.`;
+    $("locate-view").hidden = true;
+  }
 }
 
 function setupLibrary() {
@@ -952,7 +1040,8 @@ function setupLibrary() {
     const visible = visibleSeries();
     if (visible.length && !visible.some((series) => series.name === librarySelected)) showSeries(visible[0].name);
   };
-  $("chart-start").onclick = () => post("/api/library/chart", {series: librarySelected});
+  $("locate-start").onclick = locate;
+  $("locate-query").onkeydown = (event) => { if (event.key === "Enter") locate(); };
 }
 
 function cell(text, className = "") {
@@ -1150,15 +1239,18 @@ const handlers = {
   },
   charting(event) {
     chartBusy = Boolean(event.name);
-    updateChartButton();
-    $("chart-status").textContent = chartBusy ? "Plate-solving and drawing the chart…" : "";
-    if (chartBusy) clearFailure("charting");
-    else if (event.error) showFailure(event);
+    if (chartBusy) {
+      clearFailure("charting");
+      return;
+    }
+    if (event.error && chartFor) chartFailed.set(chartFor, event.error);
+    if (event.error) showFailure(event);
+    chartFor = null;
+    // The chart is drawn or failed, or another one ended so this series' turn has come
+    const selected = librarySeries.find((series) => series.name === librarySelected);
+    if (selected?.kind === "light" && $("library").classList.contains("active")) showSeries(librarySelected);
   },
-  chart(event) {
-    if (event.series === librarySelected) showSeries(event.series);
-    loadLibrary();
-  },
+  chart() { loadLibrary(); },
   autofocus(event) {
     toast(`Focused at step ${event.step > 0 ? "+" : ""}${event.step}, HFR ${event.hfr.toFixed(2)} px`, {notice: true});
   },
