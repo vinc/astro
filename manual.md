@@ -433,14 +433,14 @@ with its frames and what it holds, and can show only lights, darks or flats.
 A chosen series shows its stack, or its live stack, or for a dark or flat
 series its master, and its frames, each shown once clicked.
 
-A light series also shows its chart: its image on a star chart like
-`chart --overlay`, with the horizon and the Moon at the time it was taken,
-saved as `<series>-chart.png`. The chart is drawn when the series is first
+A light series also shows its chart: the outline of its field on a star chart
+like `chart`, with the horizon and the Moon at the time it was taken, saved as
+`<series>-chart.png`. The chart is drawn when the series is first
 shown, and again once a newer stack is made, by plate-solving the stack or else
 the middle frame. The solution is kept beside the image, as `.new`, so it is
 only solved once. Locate then tells whether a star, deep-sky object or Solar
-System body is in the image, at the time of the series, and shows it circled,
-or how far it is from the image.
+System body is in the image, at the time of the series, and shows the image
+with it circled, or how far it is from the image.
 
 The library is `library.toml` in the directory the server runs in, with a
 section per series directory describing its frames from their EXIF data:

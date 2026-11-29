@@ -23,6 +23,7 @@ from astropy.io import fits
 from astropy.time import Time
 from matplotlib import image as mpimage, style
 from matplotlib.figure import Figure
+from matplotlib.patches import Circle
 import numpy as np
 
 from astro import capture as capture_command, center, chart, convert, focus, stack, visible, weather
@@ -328,20 +329,18 @@ def preview_file(path):
     return output.getvalue()
 
 
-def locate_png(pixels, x, y, title):
-    """Return a close-up of an image around a target, circled, as a PNG."""
+def locate_png(pixels, x, y):
+    """Return a whole image with a target circled, as a PNG small enough for a browser."""
     height, width = pixels.shape[:2]
-    # A sixth of the image either way shows the target among enough stars to recognise the field
-    radius = max(min(width, height) // 6, 20)
-    x0, x1 = max(0, int(x) - radius), min(width, int(x) + radius)
-    y0, y1 = max(0, int(y) - radius), min(height, int(y) + radius)
-    figure = Figure(figsize=(8, 8 * (y1 - y0) / (x1 - x0)), facecolor="black")
-    axes = figure.add_axes((0, 0, 1, 0.92))
-    axes.imshow(pixels[y0:y1, x0:x1], origin="lower", extent=(x0 - 0.5, x1 - 0.5, y0 - 0.5, y1 - 0.5),
-                interpolation="nearest")
-    axes.scatter([x], [y], s=600, facecolors="none", edgecolors="#e06c6c", linewidths=2)
+    scale = min(1, PREVIEW_WIDTH / width)
+    figure = Figure(figsize=(width * scale / 100, height * scale / 100), dpi=100, facecolor="black")
+    axes = figure.add_axes((0, 0, 1, 1))
+    # The first row at the top, as the stack and frame PNGs are saved, so it matches the image shown above it
+    axes.imshow(pixels, origin="upper")
+    axes.add_patch(Circle((x, y), radius=max(width, height) / 40, fill=False, edgecolor="#e06c6c", linewidth=2))
+    axes.set_xlim(-0.5, width - 0.5)
+    axes.set_ylim(height - 0.5, -0.5)
     axes.set_axis_off()
-    figure.suptitle(title, color="white")
     output = io.BytesIO()
     figure.savefig(output, format="png", dpi=100, facecolor="black")
     return output.getvalue()
@@ -1093,13 +1092,13 @@ class App:
         """Plate-solve a series and draw where it lies in the sky, over the star chart, as <series>-chart.png."""
         self.hub.log(f"Plate-solving {self.chart_source(name).name} to chart {name}")
         with tempfile.TemporaryDirectory(prefix="astro-chart-") as temporary:
-            source, solved = self.solved_image(name, temporary)
+            _, solved = self.solved_image(name, temporary)
             header = fits.getheader(solved)
-            image = chart.render_image(source, solved)
         time = Time(header["DATE-AVG"], format="isot", scale="utc")
         horizon, moon = (None, None) if self.observer is None else chart.horizon_and_moon(self.observer, time)
         output = self.root / name / f"{name}-chart.png"
-        chart.draw_chart([chart.footprint(header)], output, images=[image], horizon=horizon, moon=moon,
+        # The image itself shows above the chart, so the chart only outlines where it lies
+        chart.draw_chart([chart.footprint(header)], output, horizon=horizon, moon=moon,
                          title=f"{name}\n{chart.local_time(time, self.timezone)}")
         self.hub.log(f"Saved {output.name} in {name}")
         self.hub.publish("chart", series=name, file=output.name)
@@ -1126,7 +1125,7 @@ class App:
             away = float(chart.separation(np.array([ra]), np.array([dec]), center)[0])
             return {"inside": False, "name": target, "away": round(away, 1)}
         x, y = (float(value) for value in wcs.world_to_pixel_values(ra, dec))
-        image = self.images.put("locate", locate_png(pixels, x, y, f"{target}\n{chart.local_time(time, self.timezone)}"))
+        image = self.images.put("locate", locate_png(pixels, x, y))
         return {"inside": True, "name": target, "x": round(x), "y": round(y), "image": image}
 
     def target_position(self, query, time):

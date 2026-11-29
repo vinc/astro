@@ -93,6 +93,7 @@
   .library tr.night th { position: static; color: var(--text); background: var(--bg); padding-top: 10px; }
   .library td.detail { color: var(--muted); white-space: normal; }
   .library .controls { margin-bottom: 8px; }
+  .split.frames { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
   .chart-row { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
   .loader {
     width: 32px; height: 32px; margin: 40px auto; border-radius: 50%;
@@ -360,9 +361,9 @@
           <div class="view" id="locate-view" hidden></div>
         </div>
         <h2 class="subhead">Frames</h2>
-        <div class="split">
-          <div class="view" id="frame-preview"><div class="empty">Choose a frame to see it.</div></div>
+        <div class="split frames">
           <div class="table-wrap"><table><tbody id="library-frames"></tbody></table></div>
+          <div class="view" id="frame-preview"><div class="empty">Choose a frame to see it.</div></div>
         </div>
       </div>
     </div>

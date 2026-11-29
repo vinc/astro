@@ -1106,7 +1106,8 @@ class LibraryTabTests(ServerCase):
             self.assertEqual(status, 200, result)
             self.app.charting.join(timeout=60)
         self.assertEqual(solving.call_args.args[0], stacked)
-        self.assertEqual(self.drawn["images"], ["pixels"])
+        # The image shows above the chart, which only outlines where it lies
+        self.assertNotIn("images", self.drawn)
         # The server knows where the observer stands, so the horizon and the Moon are drawn
         self.assertIsNotNone(self.drawn["horizon"])
         self.assertEqual(self.latest("chart"), {**self.latest("chart"), "series": "20261127-2200-light",
