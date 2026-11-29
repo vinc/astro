@@ -17,6 +17,8 @@ from astropy.io import fits
 from astro.convert import camera_temperature, exif_value, read_tags
 
 NAME = "library.toml"
+# The fingerprint of each series' frames when it was last described, which tells when to describe it again
+STATE = ".library.json"
 # Series directories as capture names them, with a number added for a second series in the same minute
 SERIES = re.compile(r"\d{8}-\d{4}-(light|dark|flat)(-\d+)?")
 # The master a dark or flat series keeps, beside its frames
@@ -72,40 +74,19 @@ def number(value):
 
 
 def describe(directory):
-    """Describe a series from its frames: the RAW files' EXIF, or else the FITS frames' headers.
+    """Describe a series from its exposures: each RAW file's EXIF, and the header of each FITS frame without one.
 
-    Return None for a directory with no frames yet.
+    A RAW file and the FITS frame converted from it are one exposure. Return None for a directory with no frames.
     """
     directory = Path(directory)
     raws = raw_files(directory)
-    if raws:
-        tags = read_tags(raws[0])
-        exposure = exif_value(tags, "EXIF ExposureTime")
-        values = {
-            "camera": exif_value(tags, "Image Model"),
-            "scope": exif_value(tags, "EXIF LensModel"),
-            "focal": exif_value(tags, "EXIF FocalLength"),
-            "shutter": None if exposure is None else shutter_label(Fraction(exposure)),
-            "aperture": exif_value(tags, "EXIF FNumber"),
-            "iso": exif_value(tags, "EXIF ISOSpeedRatings"),
-        }
-        temperatures = [camera_temperature(tags)] + [camera_temperature(read_tags(path)) for path in raws[1:]]
-    else:
-        frames = sorted(path for path in directory.glob("*.fit") if is_frame(path))
-        if not frames:
-            return None
-        headers = [fits.getheader(path) for path in frames]
-        header = headers[0]
-        exposure = header.get("EXPTIME")
-        values = {
-            "camera": header.get("INSTRUME"),
-            "scope": header.get("OBJECTIV"),
-            "focal": header.get("FOCALLEN"),
-            "shutter": None if exposure is None else shutter_label(exposure),
-            "aperture": header.get("FNUMBER"),
-            "iso": header.get("ISO"),
-        }
-        temperatures = [header.get("CCD-TEMP") for header in headers]
+    stems = {path.stem for path in raws}
+    converted = [path for path in sorted(directory.glob("*.fit")) if is_frame(path) and path.stem not in stems]
+    readings = [_raw_reading(read_tags(path)) for path in raws] + [_fits_reading(fits.getheader(path))
+                                                                  for path in converted]
+    if not readings:
+        return None
+    values, _ = readings[0]
     section = {}
     for key, value in values.items():
         if value is None or str(value).strip() == "":
@@ -118,10 +99,51 @@ def describe(directory):
         else:
             value = str(value).strip()
         section[key] = value
-    temperatures = [value for value in temperatures if isinstance(value, (int, float)) and not isinstance(value, bool)]
+    temperatures = [temperature for _, temperature in readings
+                    if isinstance(temperature, (int, float)) and not isinstance(temperature, bool)]
     if temperatures:
         section["temperature"] = number(statistics.median(temperatures))
     return section
+
+
+def _raw_reading(tags):
+    exposure = exif_value(tags, "EXIF ExposureTime")
+    return {
+        "camera": exif_value(tags, "Image Model"),
+        "scope": exif_value(tags, "EXIF LensModel"),
+        "focal": exif_value(tags, "EXIF FocalLength"),
+        "shutter": None if exposure is None else shutter_label(Fraction(exposure)),
+        "aperture": exif_value(tags, "EXIF FNumber"),
+        "iso": exif_value(tags, "EXIF ISOSpeedRatings"),
+    }, camera_temperature(tags)
+
+
+def _fits_reading(header):
+    exposure = header.get("EXPTIME")
+    return {
+        "camera": header.get("INSTRUME"),
+        "scope": header.get("OBJECTIV"),
+        "focal": header.get("FOCALLEN"),
+        "shutter": None if exposure is None else shutter_label(exposure),
+        "aperture": header.get("FNUMBER"),
+        "iso": header.get("ISO"),
+    }, header.get("CCD-TEMP")
+
+
+def fingerprint(directory):
+    """Name, size and time of each frame of a series, which change whenever a frame is added, removed or converted."""
+    frames = [path for path in Path(directory).iterdir()
+              if path.suffix.lower() == ".cr2" or is_frame(path)]
+    return sorted([path.name, (stat := path.stat()).st_size, stat.st_mtime_ns] for path in frames)
+
+
+def load_state(root):
+    """Return the fingerprint of each series as it was when last described, kept beside library.toml."""
+    try:
+        state = json.loads((Path(root) / STATE).read_text())
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
 
 
 def load(root):
@@ -161,32 +183,46 @@ def record(root, name, skip=()):
     return update(root, skip=skip, force=(name,))
 
 
-def update(root, skip=(), force=()):
-    """Describe each series directory that has frames but no section yet, or whose frames changed, and return the library.
+def update(root, skip=(), force=(), problems=None):
+    """Describe each series that has frames but no section yet, or whose frames changed, and return the library.
 
-    Adding, removing or converting a frame changes its directory, so a series whose directory changed after
-    library.toml was last written is described again, keeping the temperature that picks its darks current.
-    Every write goes through here, so library.toml is only written once every series that changed is described
-    again, and its time tells which series changed since. A series named in force is described again regardless,
-    and one named in skip, still being captured, waits until it ends.
+    Each series' frames are fingerprinted just before it is described, so frames added meanwhile change the
+    fingerprint, and the series is described again next time. A section without a fingerprint, as one written by
+    hand, is kept until its frames change. A series named in force is described again regardless, and one named
+    in skip, still being captured, waits until it ends. A series that cannot be read is left as it was, and
+    reported in problems as (name, message), so the others still count.
     """
     root = Path(root)
     library = load(root)
-    path = root / NAME
-    written = path.stat().st_mtime_ns if path.exists() else None
-    changed = False
+    state = load_state(root)
+    changed = recorded = False
     for directory in sorted(root.iterdir()) if root.is_dir() else []:
-        if directory.name in skip or kind(directory.name) is None or not directory.is_dir():
+        name = directory.name
+        if name in skip or kind(name) is None or not directory.is_dir():
             continue
-        fresh = written is not None and directory.stat().st_mtime_ns <= written
-        if directory.name in library and fresh and directory.name not in force:
+        try:
+            observed = fingerprint(directory)
+            if name in library and name not in force:
+                if name not in state:
+                    state[name], recorded = observed, True
+                if state[name] == observed:
+                    continue
+            section = describe(directory)
+        except (OSError, ValueError) as exc:
+            if problems is not None:
+                problems.append((name, str(exc)))
             continue
-        section = describe(directory)
-        if section is not None and library.get(directory.name) != section:
-            library[directory.name] = section
-            changed = True
+        if section is None:
+            continue
+        state[name], recorded = observed, True
+        if library.get(name) != section:
+            library[name], changed = section, True
     if changed:
         save(root, library)
+    if changed or recorded:
+        temporary = root / f"{STATE}.tmp"
+        temporary.write_text(json.dumps(state, indent=1, sort_keys=True))
+        temporary.replace(root / STATE)
     return library
 
 

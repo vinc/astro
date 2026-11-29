@@ -85,6 +85,16 @@ class DescribeTests(LibraryCase):
         self.assertEqual(library.describe(directory), {"camera": "Canon EOS 600D", "focal": 28, "shutter": "1/500",
                                                        "aperture": 5.6, "iso": 800, "temperature": 18})
 
+    def test_a_raw_file_and_its_fits_frame_are_one_exposure_beside_fits_only_frames(self):
+        directory = self.series("20261127-2350-dark", raws=1)
+        for name, temperature in (("IMG_0000.fit", 28), ("old0.fit", 10), ("old1.fit", 10)):
+            fits.writeto(directory / name, np.zeros((2, 2)), fits.Header({"INSTRUME": "Canon EOS 600D", "ISO": 800,
+                                                                          "EXPTIME": 5.0, "CCD-TEMP": temperature}))
+        with patch.object(library, "read_tags", return_value=tags(temperature="28 C")):
+            section = library.describe(directory)
+        # 28 °C once for the RAW file and its frame, and 10 °C for each frame without a RAW file
+        self.assertEqual(section["temperature"], 10)
+
     def test_a_series_without_frames_is_not_described(self):
         self.assertIsNone(library.describe(self.series("20261127-2350-light", raws=0)))
 
@@ -155,6 +165,41 @@ class FileTests(LibraryCase):
         with patch.object(library, "read_tags", return_value=tags()):
             library.record(self.root, "20261127-2350-dark")
         self.assertEqual(library.load(self.root)["20261127-2350-dark"]["temperature"], 18)
+
+    def test_frames_added_while_a_series_is_described_are_seen_next_time(self):
+        directory = self.series("20261127-2350-dark", raws=1)
+
+        def copy_meanwhile(path):
+            (directory / "IMG_0009.CR2").write_text("raw")
+            return tags(temperature="10 C")
+
+        with patch.object(library, "read_tags", side_effect=copy_meanwhile):
+            library.update(self.root)
+        with patch.object(library, "read_tags", return_value=tags(temperature="28 C")):
+            entries = library.update(self.root)
+        self.assertEqual(entries["20261127-2350-dark"]["temperature"], 28)
+
+    def test_a_series_edited_by_hand_is_kept_until_its_frames_change(self):
+        directory = self.series("20261127-2350-dark", raws=1)
+        library.save(self.root, {"20261127-2350-dark": {"camera": "edited by hand"}})
+        with patch.object(library, "read_tags", side_effect=AssertionError("read again")):
+            self.assertEqual(library.update(self.root)["20261127-2350-dark"], {"camera": "edited by hand"})
+            library.save(self.root, {"20261127-2350-dark": {"camera": "edited again"}})
+            self.assertEqual(library.update(self.root)["20261127-2350-dark"], {"camera": "edited again"})
+        (directory / "IMG_0001.CR2").write_text("raw")
+        with patch.object(library, "read_tags", return_value=tags()):
+            self.assertEqual(library.update(self.root)["20261127-2350-dark"]["camera"], "Canon EOS 600D")
+
+    def test_a_damaged_series_is_reported_and_the_others_described(self):
+        damaged = self.root / "20261127-2130-flat"
+        damaged.mkdir()
+        (damaged / "frame0.fit").write_text("not a FITS file")
+        self.series("20261127-2200-light")
+        problems = []
+        with patch.object(library, "read_tags", return_value=tags()):
+            entries = library.update(self.root, problems=problems)
+        self.assertEqual(list(entries), ["20261127-2200-light"])
+        self.assertEqual([name for name, _ in problems], ["20261127-2130-flat"])
 
     def test_an_unreadable_library_is_reported_rather_than_overwritten(self):
         (self.root / library.NAME).write_text("[20261127-2350-dark\n")

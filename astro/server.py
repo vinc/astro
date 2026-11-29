@@ -472,7 +472,10 @@ class App:
             self.need_live_view()
         zoom = choice(body, "zoom", ZOOMS, 5)
         iso = self.camera_setting("iso", text(body, "iso", self.focus_settings["iso"]))
-        shutterspeed = self.camera_setting("shutterspeed", text(body, "shutterspeed", self.focus_settings["shutterspeed"]))
+        # Live view does not use the shutter speed, so only RAW captures need one the camera offers
+        shutterspeed = text(body, "shutterspeed", self.focus_settings["shutterspeed"])
+        if not live:
+            shutterspeed = self.camera_setting("shutterspeed", shutterspeed)
         interval = number(body, "interval", 1, minimum=0)
         self.jobs.start("focus", lambda stop: self.focus_loop(stop, live, zoom, iso, shutterspeed, interval))
         return {"ok": True}
@@ -812,9 +815,17 @@ class App:
         return {"ok": True}
 
     def read_library(self):
-        """Return library.toml, adding the series it lacks, except one still being captured."""
+        """Return library.toml, describing the series it lacks or that changed, except one still being captured.
+
+        A series that cannot be read is reported and left out, so it cannot stop a stack of the others.
+        """
+        problems = []
         with self.library_lock:
-            return library.update(self.root, skip=() if self.capturing is None else (self.capturing,))
+            entries = library.update(self.root, skip=() if self.capturing is None else (self.capturing,),
+                                     problems=problems)
+        for name, message in problems:
+            self.hub.log(f"Could not describe {name} in {library.NAME}: {message}")
+        return entries
 
     def fill_library(self):
         """Describe in library.toml the series it lacks, such as those captured before the server started."""
@@ -855,7 +866,7 @@ class App:
         with self.master_lock:
             path = library.master_path(self.root, name)
             frames = self.series_frames(name, kind)
-            if path.exists() and all(frame.stat().st_mtime <= path.stat().st_mtime for frame in frames):
+            if self.master_is_current(path, frames):
                 return path
             combine = stack.master_dark if kind == "dark" else stack.master_flat
             data, metadata = combine(frames, progress)
@@ -863,13 +874,26 @@ class App:
             self.hub.log(f"Saved the master {kind} of {name} as {name}/{path.name}")
             return path
 
+    @staticmethod
+    def master_is_current(path, frames):
+        """Tell whether a master was combined from exactly these frames, none of them changed since."""
+        try:
+            if stack.master_sources(path) != {frame.name for frame in frames}:
+                return False
+            made = path.stat().st_mtime
+        except OSError:
+            return False
+        return all(frame.stat().st_mtime <= made for frame in frames)
+
     def series_master(self, directory):
         """Combine the master of a dark or flat series once its frames are converted, ready for the library."""
         kind = library.kind(directory.name)
-        if kind not in library.MASTERS or not self.series_frames(directory.name, kind):
+        if kind not in library.MASTERS:
             return
+        # The series may have been moved or emptied meanwhile, which must not stop the frames that follow
         try:
-            self.calibration_master(directory.name, kind)
+            if self.series_frames(directory.name, kind):
+                self.calibration_master(directory.name, kind)
         except Exception as exc:
             self.hub.log(f"Could not combine the master {kind} of {directory.name}: {error_text(exc)}")
 
@@ -895,7 +919,12 @@ class App:
         chosen = dict(requested)
         unmatched = []
         if "library" in chosen.values():
-            entries = self.read_library()
+            try:
+                entries = self.read_library()
+            except (OSError, ValueError) as exc:
+                # An unreadable library.toml leaves the stack without calibration rather than without a stack
+                self.hub.log(f"Could not read {library.NAME}: {error_text(exc)}")
+                entries = {}
             light = entries.get(lights, {})
             for kind, name in chosen.items():
                 if name == "library":

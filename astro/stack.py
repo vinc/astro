@@ -186,6 +186,12 @@ def write_master(path, data, metadata, frames):
     temporary.replace(path)
     return path
 
+def master_sources(path):
+    """Return the names of the frames a master was combined from, as write_master records them."""
+    path = Path(path)
+    prefix = f"{path.stem.capitalize()} "
+    return {line[len(prefix):] for line in fits.getheader(path).get("HISTORY", []) if line.startswith(prefix)}
+
 def read_master(path, keys):
     """Return a master's data, the metadata lights are checked against, and its header."""
     data, header = fits.getdata(path, header=True)

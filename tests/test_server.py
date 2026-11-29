@@ -475,6 +475,15 @@ class CaptureServerTests(ServerCase):
         self.assertIn(f"Saved the master dark of {directory.name} as {directory.name}/dark.fit",
                       [event["text"] for event in self.app.hub.logs])
 
+    def test_the_frame_worker_outlives_a_series_moved_before_its_master(self):
+        # The end of a dark series whose directory is gone, as when moved away before its frames were processed
+        self.app.processing.put((self.app.root / "20261127-2300-dark",))
+        self.wait_for(lambda: self.app.processing.empty())
+        time.sleep(0.2)
+        self.assertTrue(self.app.processor.is_alive())
+        self.assertTrue(any(event["text"].startswith("Could not combine the master dark of 20261127-2300-dark")
+                            for event in self.app.hub.logs))
+
     def test_a_master_that_cannot_be_combined_is_reported(self):
         # These frames lack the RAW black level that flats need
         directory = self.run_series(frames=2, kind="flat")
@@ -595,6 +604,8 @@ class CaptureServerTests(ServerCase):
         with patch.object(self.app.jobs, "start") as start, patch.object(self.app, "focus_loop") as loop:
             self.assertEqual(self.post("/api/focus/start", {"live": False, "iso": "1", "shutterspeed": ""})[0], 200)
             start.call_args.args[1](None)
+            # Live view does not use the shutter speed, so one the camera does not offer is no reason to refuse it
+            self.assertEqual(self.post("/api/focus/start", {"live": True, "shutterspeed": "1/3"})[0], 200)
         # An empty setting leaves the camera's own
         self.assertEqual(loop.call_args.args[3:5], ("100", None))
         for path, body in [("/api/focus/start", {"iso": "12800"}), ("/api/focus/auto", {"iso": "12800"}),
@@ -699,6 +710,23 @@ class CalibratedStackTests(ServerCase):
         self.assertEqual(converted, ["dark3.CR2"])
         self.assertEqual(self.latest("calibrated")["darks"], "20261127-2130-dark")
         self.assertEqual(fits.getheader(darks / "dark.fit")["NDARKS"], 4)
+
+    def test_a_master_is_combined_again_once_a_frame_is_removed(self):
+        self.stack(darks="20261127-2130-dark")
+        (self.root / "20261127-2130-dark" / "dark2.fit").unlink()
+        self.stack(darks="20261127-2130-dark")
+        self.assertEqual(fits.getheader(self.root / "20261127-2130-dark" / "dark.fit")["NDARKS"], 2)
+
+    def test_a_damaged_series_or_library_does_not_stop_a_stack(self):
+        (self.root / "20261127-2150-dark" / "dark0.fit").write_text("not a FITS file")
+        self.stack()
+        self.assertEqual(self.latest("calibrated")["file"], "20261127-2100-light-stack.fit")
+        self.assertTrue(any(event["text"].startswith("Could not describe 20261127-2150-dark in library.toml")
+                            for event in self.app.hub.logs))
+        (self.root / library.NAME).write_text("[unfinished\n")
+        self.stack(deband=0.5)
+        self.assertEqual(self.latest("calibrated")["deband"], 0.5)
+        self.assertTrue(any(event["text"].startswith("Could not read library.toml") for event in self.app.hub.logs))
 
     def test_a_master_is_combined_again_once_its_frames_are_newer(self):
         from tests.test_calibration import raw_frame
