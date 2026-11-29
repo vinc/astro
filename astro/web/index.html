@@ -85,6 +85,15 @@
   input.wide { width: 13em; }
   label.check { flex-direction: row; align-items: center; gap: 6px; font-size: 14px; color: var(--text); padding-bottom: 7px; }
   label.check input { width: auto; }
+  .library { display: grid; grid-template-columns: minmax(300px, 1fr) minmax(0, 3fr); gap: 16px; align-items: start; }
+  .library .table-wrap { max-height: 80vh; }
+  .library tbody tr.series { cursor: pointer; }
+  .library tbody tr.series:hover td { background: #1b2026; }
+  .library tbody tr.selected td, .library tbody tr.selected:hover td { background: #1c3a52; }
+  .library tr.night th { position: static; color: var(--text); background: var(--bg); padding-top: 10px; }
+  .library td.detail { color: var(--muted); white-space: normal; }
+  .library .controls { margin-bottom: 8px; }
+  .chart-row { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
   .split { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; align-items: start; }
   @media (max-width: 800px) { .split { grid-template-columns: minmax(0, 1fr); } }
   /* Before any frame, the latest frame's view takes the whole width */
@@ -162,6 +171,7 @@
   <button data-tab="center">Center</button>
   <button data-tab="capture">Capture</button>
   <button data-tab="stack">Stack</button>
+  <button data-tab="library">Library</button>
 </nav>
 <main>
   <section id="weather" class="active">
@@ -305,6 +315,46 @@
       <h2 class="subhead" id="live-heading" hidden>Live stack</h2>
       <div class="title" id="stack-title"></div>
       <div class="view" id="stack-view"><div class="empty">Capture light frames to see them stacked as they arrive.</div></div>
+    </div>
+  </section>
+  <section id="library">
+    <p class="note" id="library-empty" hidden>No series yet. Series appear here once captured, in this directory.</p>
+    <div class="library">
+      <div>
+        <div class="controls">
+          <fieldset>
+            <legend>Series</legend>
+            <label>Kind
+              <select id="library-kind">
+                <option value="">All</option>
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+                <option value="flat">Flat</option>
+              </select>
+            </label>
+          </fieldset>
+        </div>
+        <div class="table-wrap"><table><tbody id="library-rows"></tbody></table></div>
+      </div>
+      <div id="library-detail" hidden>
+        <div class="title" id="library-title"></div>
+        <div class="report" id="library-settings"></div>
+        <h2 class="subhead" id="library-result-heading"></h2>
+        <div class="view" id="library-result"></div>
+        <div id="library-field">
+          <h2 class="subhead">Field</h2>
+          <div class="chart-row">
+            <button class="action primary" id="chart-start">Chart</button>
+            <span class="report" id="chart-status"></span>
+          </div>
+          <div class="view" id="library-chart"><div class="empty">Chart the series to see where it lies in the sky.</div></div>
+        </div>
+        <h2 class="subhead">Frames</h2>
+        <div class="split">
+          <div class="view" id="frame-preview"><div class="empty">Choose a frame to see it.</div></div>
+          <div class="table-wrap"><table><tbody id="library-frames"></tbody></table></div>
+        </div>
+      </div>
     </div>
   </section>
   <div id="log" hidden></div>
@@ -740,6 +790,171 @@ function setupStack() {
   loadDirectories();
 }
 
+// The Library tab: every series of library.toml, by night, and the one chosen with its result, chart and frames
+let librarySeries = [];
+let librarySelected = null;
+// The frame shown of the chosen series, kept when the series is shown again, as after a chart
+let frameShown = null;
+let chartBusy = false;
+
+function seriesTime(name) {
+  const [, year, month, day, hour, minute] = name.match(/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})/);
+  return new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute));
+}
+
+function nightOf(name) {
+  // A series taken after midnight belongs to the night that began the evening before
+  const time = seriesTime(name);
+  if (time.getHours() < 12) time.setDate(time.getDate() - 1);
+  return time.toLocaleDateString(undefined, {weekday: "short", day: "numeric", month: "short", year: "numeric"});
+}
+
+function settingsText(section, kind) {
+  const parts = [section.camera, section.scope];
+  if (section.focal !== undefined) parts.push(`${section.focal} mm`);
+  if (section.shutter !== undefined) parts.push(`${section.shutter} s`);
+  if (section.aperture !== undefined) parts.push(`f/${section.aperture}`);
+  if (section.iso !== undefined) parts.push(`ISO ${section.iso}`);
+  if (kind === "dark" && section.temperature !== undefined) parts.push(`${section.temperature} °C`);
+  return parts.filter(Boolean).join(" · ");
+}
+
+function seriesContents(series) {
+  const contents = [`${series.frames} frame${series.frames === 1 ? "" : "s"}`];
+  if (series.images.some((file) => file.endsWith("-stack.png") && !file.endsWith("-live-stack.png"))) contents.push("stack");
+  else if (series.images.some((file) => file.endsWith("-live-stack.png"))) contents.push("live stack");
+  if (series.master) contents.push(series.master);
+  if (series.images.some((file) => file.endsWith("-chart.png"))) contents.push("chart");
+  return contents.join(" · ");
+}
+
+async function loadLibrary() {
+  try {
+    const response = await fetch("/api/library");
+    const result = await response.json();
+    if (!response.ok) {
+      toast(result.error || response.statusText);
+      return;
+    }
+    librarySeries = result;
+  } catch (error) {
+    toast(`Cannot reach the server: ${error.message}`);
+    return;
+  }
+  $("library-empty").hidden = librarySeries.length > 0;
+  renderLibrary();
+  if (librarySelected && librarySeries.some((series) => series.name === librarySelected)) return;
+  const first = visibleSeries()[0];
+  if (first) showSeries(first.name);
+  else $("library-detail").hidden = true;
+}
+
+function visibleSeries() {
+  const kind = $("library-kind").value;
+  return librarySeries.filter((series) => !kind || series.kind === kind);
+}
+
+function renderLibrary() {
+  const rows = [];
+  let night = null;
+  for (const series of visibleSeries()) {
+    if (nightOf(series.name) !== night) {
+      night = nightOf(series.name);
+      const tr = document.createElement("tr");
+      tr.className = "night";
+      const th = document.createElement("th");
+      th.colSpan = 3;
+      th.textContent = `Night of ${night}`;
+      tr.append(th);
+      rows.push(tr);
+    }
+    const tr = document.createElement("tr");
+    tr.className = series.name === librarySelected ? "series selected" : "series";
+    tr.dataset.name = series.name;
+    const time = seriesTime(series.name).toLocaleTimeString(undefined, {hour: "2-digit", minute: "2-digit"});
+    const detail = cell(seriesContents(series), "detail");
+    detail.title = settingsText(series.section, series.kind);
+    tr.append(cell(time), cell(series.kind), detail);
+    tr.onclick = () => showSeries(series.name);
+    rows.push(tr);
+  }
+  $("library-rows").replaceChildren(...rows);
+}
+
+function libraryImage(name, file) {
+  // The same file is drawn again after a new stack or chart, so each showing asks for it afresh
+  return `/api/library/${encodeURIComponent(name)}/${encodeURIComponent(file)}?t=${Date.now()}`;
+}
+
+async function showSeries(name) {
+  if (name !== librarySelected) frameShown = null;
+  librarySelected = name;
+  renderLibrary();
+  let entry;
+  try {
+    const response = await fetch(`/api/library/${encodeURIComponent(name)}`);
+    entry = await response.json();
+    if (!response.ok) {
+      toast(entry.error || response.statusText);
+      return;
+    }
+  } catch (error) {
+    toast(`Cannot reach the server: ${error.message}`);
+    return;
+  }
+  if (librarySelected !== name) return;
+  $("library-detail").hidden = false;
+  $("library-title").textContent = `${name}: ${seriesContents(entry)}`;
+  $("library-settings").textContent = settingsText(entry.section, entry.kind);
+  // The calibrated stack, else the live stack, or a dark or flat series' master
+  const result = [
+    [`${name}-rgb-stack.png`, "Stack"], [`${name}-stack.png`, "Stack"], [`${name}-live-stack.png`, "Live stack"],
+    [entry.master, `Master ${entry.kind}`],
+  ].find(([file]) => file && (entry.images.includes(file) || file === entry.master));
+  $("library-result-heading").hidden = $("library-result").hidden = !result;
+  if (result) {
+    $("library-result-heading").textContent = result[1];
+    showImage($("library-result"), libraryImage(name, result[0]));
+  }
+  $("library-field").hidden = entry.kind !== "light";
+  const chartFile = `${name}-chart.png`;
+  if (entry.images.includes(chartFile)) showImage($("library-chart"), libraryImage(name, chartFile));
+  else $("library-chart").replaceChildren(Object.assign(document.createElement("div"),
+    {className: "empty", textContent: "Chart the series to see where it lies in the sky."}));
+  $("chart-start").textContent = entry.images.includes(chartFile) ? "Chart again" : "Chart";
+  updateChartButton();
+  const rows = entry.frame_names.map((frame, index) => {
+    const tr = document.createElement("tr");
+    tr.className = frame === frameShown ? "series selected" : "series";
+    tr.append(cell(index + 1, "number"), cell(frame));
+    tr.onclick = () => {
+      frameShown = frame;
+      $("library-frames").querySelectorAll("tr").forEach((row) => row.classList.toggle("selected", row === tr));
+      showImage($("frame-preview"), libraryImage(name, frame));
+    };
+    return tr;
+  });
+  $("library-frames").replaceChildren(...rows);
+  if (!entry.frame_names.includes(frameShown)) {
+    frameShown = null;
+    $("frame-preview").replaceChildren(Object.assign(document.createElement("div"),
+      {className: "empty", textContent: rows.length ? "Choose a frame to see it." : "No frames."}));
+  }
+}
+
+function updateChartButton() {
+  $("chart-start").disabled = chartBusy || !librarySelected;
+}
+
+function setupLibrary() {
+  $("library-kind").onchange = () => {
+    renderLibrary();
+    const visible = visibleSeries();
+    if (visible.length && !visible.some((series) => series.name === librarySelected)) showSeries(visible[0].name);
+  };
+  $("chart-start").onclick = () => post("/api/library/chart", {series: librarySelected});
+}
+
 function cell(text, className = "") {
   const td = document.createElement("td");
   td.textContent = text;
@@ -754,6 +969,7 @@ function setupTabs() {
     document.querySelectorAll("main section").forEach((section) => section.classList.toggle("active", section.id === name));
     try { localStorage.setItem("tab", name); } catch (error) { /* ignore */ }
     if (name === "stack") loadDirectories();
+    if (name === "library") loadLibrary();
     // The aperture choices change with the lens, so the camera is read again when the tab opens
     if (name === "capture") post("/api/camera/refresh");
     if (name === "weather" && !loaded.has("weather")) loadWeather();
@@ -932,6 +1148,17 @@ const handlers = {
     $("report").textContent = event.report.filter((line) => line.trim() !== event.title).map((line) => line.trim()).join("\n");
     if (event.image) showImage($("center-view"), event.image);
   },
+  charting(event) {
+    chartBusy = Boolean(event.name);
+    updateChartButton();
+    $("chart-status").textContent = chartBusy ? "Plate-solving and drawing the chart…" : "";
+    if (chartBusy) clearFailure("charting");
+    else if (event.error) showFailure(event);
+  },
+  chart(event) {
+    if (event.series === librarySelected) showSeries(event.series);
+    loadLibrary();
+  },
   autofocus(event) {
     toast(`Focused at step ${event.step > 0 ? "+" : ""}${event.step}, HFR ${event.hfr.toFixed(2)} px`, {notice: true});
   },
@@ -978,6 +1205,7 @@ fetch("/api/config").then((response) => response.json()).then((value) => {
   setupCenter();
   setupCapture();
   setupStack();
+  setupLibrary();
   setupTabs();
   document.querySelectorAll(".stops").forEach((button) => { button.onclick = () => post("/api/stop"); });
   handlers.job({name: null});

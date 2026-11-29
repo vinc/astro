@@ -6,7 +6,7 @@ import tempfile
 
 import matplotlib
 from matplotlib import patheffects
-import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 import numpy as np
 from astropy import units as u
 from astropy.coordinates import AltAz, EarthLocation, SkyCoord, UnitSphericalRepresentation, get_body, get_constellation
@@ -239,7 +239,8 @@ def draw_chart(outlines, output, labels=None, fov=None, magnitude=6.0, track=Non
     wcs = chart_wcs(center, fov)
     reach = chart_reach(wcs)
 
-    fig = plt.figure(figsize=(12, 9), facecolor=SURFACE)
+    # A figure of its own rather than pyplot's, so the server can draw charts from its threads
+    fig = Figure(figsize=(12, 9), facecolor=SURFACE)
     ax = fig.add_subplot(projection=wcs)
     ax.set_facecolor(SURFACE)
     ax.set_xlim(-0.5, WIDTH - 0.5)
@@ -318,7 +319,6 @@ def draw_chart(outlines, output, labels=None, fov=None, magnitude=6.0, track=Non
     ax.set_title(title, color=TEXT)
 
     fig.savefig(output, dpi=150, bbox_inches="tight", facecolor=SURFACE)
-    plt.close(fig)
     return output
 
 def local_time(time, timezone):

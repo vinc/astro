@@ -11,10 +11,11 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from matplotlib import image as mpimage
 import numpy as np
 from astropy.io import fits
 
-from astro import center, convert, server, visible, weather
+from astro import center, convert, server, stack, visible, weather
 from astro.lib import camera, gphoto, library
 from astro.locate import PlateSolveError
 from tests.test_cameras import FakeCamera
@@ -463,9 +464,10 @@ class CaptureServerTests(ServerCase):
 
     def test_a_series_is_described_in_the_library_once_it_ends(self):
         exif = {"Image Model": "Canon EOS 600D", "EXIF ExposureTime": "5", "EXIF ISOSpeedRatings": "1600"}
+        # The frame worker describes the series after the capture, so the EXIF stays in place until it has
         with patch.object(library, "read_tags", return_value=exif):
             directory = self.run_series(frames=2)
-        section = self.wait_for(lambda: library.load(self.app.root).get(directory.name))
+            section = self.wait_for(lambda: library.load(self.app.root).get(directory.name))
         # Described once its frames are converted and its live stack saved, so its time is the final one
         self.assertEqual(section.pop("updated"), library.changed_at(directory))
         self.assertEqual(section,
@@ -1027,6 +1029,103 @@ class SkyTests(ServerCase):
                 self.assertIn("Set latitude, longitude and elevation", result["error"])
         _, _, body = self.get("/api/config")
         self.assertFalse(json.loads(body)["observer"])
+
+
+class LibraryTabTests(ServerCase):
+    def setUp(self):
+        super().setUp()
+        from tests.test_calibration import raw_frame, series
+        self.root = Path(tempfile.mkdtemp(prefix="astro-library-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.app.root = self.root
+        self.lights = self.root / "20261127-2200-light"
+        self.darks = self.root / "20261128-0130-dark"
+        for directory in (self.lights, self.darks, self.root / "notes"):
+            directory.mkdir()
+        series(self.lights, count=3)
+        frames = [raw_frame(self.darks, f"dark{index}.fit", seed=index, dark=True) for index in range(2)]
+        data, metadata = stack.master_dark(frames)
+        stack.write_master(self.darks / "dark.fit", data, metadata, frames)
+        mpimage.imsave(self.lights / "20261127-2200-light-stack.png", np.random.default_rng(0).random((60, 80)))
+
+    def get_json(self, path):
+        try:
+            with urlopen(self.base + path, timeout=30) as response:
+                return response.status, json.loads(response.read())
+        except HTTPError as error:
+            return error.code, json.loads(error.read())
+
+    def test_series_are_listed_newest_first_with_what_they_hold(self):
+        status, series = self.get_json("/api/library")
+        self.assertEqual(status, 200)
+        self.assertEqual([entry["name"] for entry in series], ["20261128-0130-dark", "20261127-2200-light"])
+        dark, light = series
+        self.assertEqual((dark["kind"], dark["frames"], dark["master"], dark["images"]), ("dark", 2, "dark.fit", []))
+        self.assertEqual(dark["section"]["camera"], "Canon EOS 600D")
+        self.assertIn("updated", dark["section"])
+        self.assertEqual((light["frames"], light["master"], light["images"]),
+                         (3, None, ["20261127-2200-light-stack.png"]))
+
+    def test_a_series_lists_its_frames_and_serves_its_images(self):
+        status, entry = self.get_json("/api/library/20261127-2200-light")
+        self.assertEqual(status, 200)
+        self.assertEqual(entry["frame_names"], ["frame0.fit", "frame1.fit", "frame2.fit"])
+        for path in ("/api/library/20261127-2200-light/20261127-2200-light-stack.png",
+                     "/api/library/20261127-2200-light/frame1.fit", "/api/library/20261128-0130-dark/dark.fit"):
+            with self.subTest(path=path):
+                status, kind, image = self.get(path)
+                self.assertEqual((status, kind), (200, "image/png"))
+                self.assertTrue(image.startswith(b"\x89PNG"))
+
+    def test_only_series_and_their_images_are_served(self):
+        for path in ("/api/library/notes", "/api/library/..%2Fetc", "/api/library/20261127-2300-light",
+                     "/api/library/20261127-2200-light/alignment.json", "/api/library/20261127-2200-light/..%2Fnotes",
+                     "/api/library/20261128-0130-dark/dark0.fit/more"):
+            with self.subTest(path=path):
+                status, _ = self.get_json(path)
+                self.assertEqual(status, 404)
+
+    def test_a_chart_plate_solves_the_stack_and_draws_its_field(self):
+        stacked = self.lights / "20261127-2200-light-stack.fit"
+        fits.writeto(stacked, np.zeros((4, 4)), fits.Header({"NCOMBINE": 3}))
+
+        def solve(path, directory, timezone, scale_low, scale_high, keep_solution, camera):
+            solved = Path(directory) / "solved.new"
+            fits.writeto(solved, np.zeros((4, 4)), fits.Header({"DATE-AVG": "2026-11-27T21:00:00.000"}))
+            return solved
+
+        def draw(outlines, output, **options):
+            Path(output).write_bytes(b"chart")
+            self.drawn = options
+
+        with patch.object(server, "solve_image", side_effect=solve) as solving, \
+                patch.object(server.chart, "render_image", return_value="pixels"), \
+                patch.object(server.chart, "footprint", return_value="outline"), \
+                patch.object(server.chart, "draw_chart", side_effect=draw):
+            status, result = self.post("/api/library/chart", {"series": "20261127-2200-light"})
+            self.assertEqual(status, 200, result)
+            self.app.charting.join(timeout=60)
+        self.assertEqual(solving.call_args.args[0], stacked)
+        self.assertEqual(self.drawn["images"], ["pixels"])
+        # The server knows where the observer stands, so the horizon and the Moon are drawn
+        self.assertIsNotNone(self.drawn["horizon"])
+        self.assertEqual(self.latest("chart"), {**self.latest("chart"), "series": "20261127-2200-light",
+                                                "file": "20261127-2200-light-chart.png"})
+        self.assertIn("20261127-2200-light-chart.png", self.get_json("/api/library/20261127-2200-light")[1]["images"])
+
+    def test_without_a_stack_the_middle_frame_is_charted_and_failures_are_kept(self):
+        with patch.object(server, "solve_image", side_effect=PlateSolveError("No solution")) as solving:
+            self.post("/api/library/chart", {"series": "20261127-2200-light"})
+            self.app.charting.join(timeout=60)
+        self.assertEqual(solving.call_args.args[0], self.lights / "frame1.fit")
+        charting = self.latest("charting")
+        self.assertEqual((charting["failed"], charting["error"]), ("chart", "No solution"))
+        for body, message in [({"series": "20261128-0130-dark"}, "Choose a light series"),
+                              ({"series": "20261127-2300-light"}, "No series named")]:
+            with self.subTest(body=body):
+                status, result = self.post("/api/library/chart", body)
+                self.assertIn(status, (400, 404))
+                self.assertIn(message, result["error"])
 
 
 class AddressTests(unittest.TestCase):

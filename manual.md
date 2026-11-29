@@ -428,6 +428,15 @@ length or aperture, so the library picks no flats for it; choose its flat
 series instead. When none suits the lights, the stack is made without them,
 and says so.
 
+The Library tab lists every series of the library, newest first, by night,
+with its frames and what it holds, and can show only lights, darks or flats.
+A chosen series shows its stack, or its live stack, or for a dark or flat
+series its master, and its frames, each shown once clicked. Chart plate-solves
+a light series, from its stack or else its middle frame, like `locate`, and
+draws its image on a star chart like `chart --overlay`, with the horizon and
+the Moon at the time it was taken, into `<series>-chart.png`. The solution is
+kept beside the image, as `.new`, so charting it again needs no new solve.
+
 The library is `library.toml` in the directory the server runs in, with a
 section per series directory describing its frames from their EXIF data:
 
@@ -473,4 +482,5 @@ Configuration: `[server]`, `[focus]`, `[center]`, `[capture]`, `[stack]`,
 | `<image>.new` | Saved plate solution of an image, reused by later commands |
 | `library.toml` | Library of the series in the server's directory |
 | `<directory>/dark.fit`, `<directory>/flat.fit` | Master dark or flat of a series, used by the server's Stack tab |
+| `<directory>/<directory>-chart.png` | Field of a light series on a star chart, from the server's Library tab |
 | `<directory>/alignment.json` | Frame alignment saved by the server's live stack, reused by `stack` |

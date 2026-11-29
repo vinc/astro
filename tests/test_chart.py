@@ -11,6 +11,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import matplotlib
+from matplotlib.figure import Figure
 matplotlib.use("Agg")
 
 import numpy as np
@@ -68,9 +69,13 @@ class ChartTests(unittest.TestCase):
 
     def render(self, outlines, **kwargs):
         figures = []
-        with patch.object(chart.plt, "close", side_effect=figures.append):
+
+        def figure(*args, **options):
+            figures.append(Figure(*args, **options))
+            return figures[-1]
+
+        with patch.object(chart, "Figure", side_effect=figure):
             chart.draw_chart(outlines, self.path / "chart.png", **kwargs)
-        self.addCleanup(lambda: [matplotlib.pyplot.close(figure) for figure in figures])
         return figures[0].axes[0]
 
     def test_footprint_follows_rotated_image_edges(self):
