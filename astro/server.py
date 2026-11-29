@@ -1095,10 +1095,13 @@ class App:
             _, solved = self.solved_image(name, temporary)
             header = fits.getheader(solved)
         time = Time(header["DATE-AVG"], format="isot", scale="utc")
-        horizon, moon = (None, None) if self.observer is None else chart.horizon_and_moon(self.observer, time)
+        horizon = moon = bodies = None
+        if self.observer is not None:
+            horizon, moon = chart.horizon_and_moon(self.observer, time)
+            bodies = chart.solar_system(self.observer, time)
         output = self.root / name / f"{name}-chart.png"
         # The image itself shows above the chart, so the chart only outlines where it lies
-        chart.draw_chart([chart.footprint(header)], output, horizon=horizon, moon=moon,
+        chart.draw_chart([chart.footprint(header)], output, horizon=horizon, moon=moon, bodies=bodies,
                          title=f"{name}\n{chart.local_time(time, self.timezone)}")
         self.hub.log(f"Saved {output.name} in {name}")
         self.hub.publish("chart", series=name, file=output.name)

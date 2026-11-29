@@ -1101,15 +1101,17 @@ class LibraryTabTests(ServerCase):
         with patch.object(server, "solve_image", side_effect=solve) as solving, \
                 patch.object(server.chart, "render_image", return_value="pixels"), \
                 patch.object(server.chart, "footprint", return_value="outline"), \
-                patch.object(server.chart, "draw_chart", side_effect=draw):
+                patch.object(server.chart, "draw_chart", side_effect=draw), \
+                patch.object(server.chart, "solar_system", return_value=[("Jupiter", "planet", 10.0, 41.0)]):
             status, result = self.post("/api/library/chart", {"series": "20261127-2200-light"})
             self.assertEqual(status, 200, result)
             self.app.charting.join(timeout=60)
         self.assertEqual(solving.call_args.args[0], stacked)
         # The image shows above the chart, which only outlines where it lies
         self.assertNotIn("images", self.drawn)
-        # The server knows where the observer stands, so the horizon and the Moon are drawn
+        # The server knows where the observer stands, so the horizon, the Moon, and the planets are drawn
         self.assertIsNotNone(self.drawn["horizon"])
+        self.assertEqual(self.drawn["bodies"], [("Jupiter", "planet", 10.0, 41.0)])
         self.assertEqual(self.latest("chart"), {**self.latest("chart"), "series": "20261127-2200-light",
                                                 "file": "20261127-2200-light-chart.png"})
         self.assertIn("20261127-2200-light-chart.png", self.get_json("/api/library/20261127-2200-light")[1]["images"])
@@ -1127,7 +1129,9 @@ class LibraryTabTests(ServerCase):
         return (patch.object(server, "solve_image", side_effect=solve),
                 patch.object(server.chart, "render_image", return_value=(pixels, WCS(header).celestial)),
                 patch.object(server.chart, "draw_chart",
-                             side_effect=lambda outlines, output, **options: Path(output).write_bytes(b"chart")))
+                             side_effect=lambda outlines, output, **options: Path(output).write_bytes(b"chart")),
+                # The planets and asteroids would otherwise be looked up from JPL's orbital elements
+                patch.object(server.chart, "solar_system", return_value=[]))
 
     def test_a_chart_is_missing_current_or_older_than_its_image(self):
         self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["chart"], "missing")
@@ -1144,11 +1148,11 @@ class LibraryTabTests(ServerCase):
         from tests.test_chart import make_header
         header = make_header(ra=10.7, dec=41.3, size=(400, 300))
         header["DATE-AVG"] = "2026-11-27T21:00:00.000"
-        solve, render, draw = self.chart_with(header)
+        solve, render, draw, bodies = self.chart_with(header)
         status, result = self.post("/api/library/locate", {"series": "20261127-2200-light", "query": "M31"})
         self.assertEqual(status, 400)
         self.assertIn("not drawn yet", result["error"])
-        with solve, render, draw:
+        with solve, render, draw, bodies:
             self.post("/api/library/chart", {"series": "20261127-2200-light"})
             self.app.charting.join(timeout=60)
             target = type("Target", (), {"label": "M31 (Andromeda Galaxy)", "ra": 10.7, "dec": 41.3})

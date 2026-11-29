@@ -434,8 +434,10 @@ A chosen series shows its stack, or its live stack, or for a dark or flat
 series its master, and its frames, each shown once clicked.
 
 A light series also shows its chart: the outline of its field on a star chart
-like `chart`, with the horizon and the Moon at the time it was taken, saved as
-`<series>-chart.png`. The chart is drawn when the series is first
+like `chart`, with the horizon, the Moon, and the planets and asteroids
+brighter than magnitude 10 at the time it was taken, saved as
+`<series>-chart.png`. Asteroids come from the orbital elements `visible`
+downloads from JPL. The chart is drawn when the series is first
 shown, and again once a newer stack is made, by plate-solving the stack or else
 the middle frame. The solution is kept beside the image, as `.new`, so it is
 only solved once. Locate then tells whether a star, deep-sky object or Solar
