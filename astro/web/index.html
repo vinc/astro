@@ -347,19 +347,19 @@
       <div id="library-detail" hidden>
         <div class="title" id="library-title"></div>
         <div class="report" id="library-settings"></div>
-        <h2 class="subhead" id="library-result-heading"></h2>
-        <div class="view" id="library-result"></div>
-        <div id="library-field">
+        <div id="library-chart-section">
           <h2 class="subhead">Chart</h2>
           <div class="view" id="library-chart"></div>
-          <h2 class="subhead">Locate</h2>
+        </div>
+        <h2 class="subhead" id="library-result-heading"></h2>
+        <div id="library-locate">
           <div class="chart-row">
             <input id="locate-query" class="wide" placeholder="M31, Vega, Jupiter, Vesta" autocapitalize="off">
             <button class="action primary" id="locate-start">Locate</button>
           </div>
           <div class="report" id="locate-result"></div>
-          <div class="view" id="locate-view" hidden></div>
         </div>
+        <div class="view" id="library-result"></div>
         <h2 class="subhead">Frames</h2>
         <div class="split frames">
           <div class="table-wrap"><table><tbody id="library-frames"></tbody></table></div>
@@ -811,6 +811,9 @@ let chartBusy = false;
 let chartFor = null;
 const chartFailed = new Map();
 let chartCurrent = false;
+// The stack image of the chosen series, and whether a located target shows in its place
+let stackUrl = null;
+let located = false;
 
 function seriesTime(name) {
   const [, year, month, day, hour, minute] = name.match(/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})/);
@@ -839,7 +842,6 @@ function seriesContents(series) {
   if (series.images.some((file) => file.endsWith("-stack.png") && !file.endsWith("-live-stack.png"))) contents.push("stack");
   else if (series.images.some((file) => file.endsWith("-live-stack.png"))) contents.push("live stack");
   if (series.master) contents.push(series.master);
-  if (series.images.some((file) => file.endsWith("-chart.png"))) contents.push("chart");
   return contents.join(" · ");
 }
 
@@ -933,13 +935,15 @@ async function showSeries(name) {
     [`${name}-rgb-stack.png`, "Stack"], [`${name}-stack.png`, "Stack"], [`${name}-live-stack.png`, "Live stack"],
     [entry.master, `Master ${entry.kind}`],
   ].find(([file]) => file && (entry.images.includes(file) || file === entry.master));
-  $("library-result-heading").hidden = $("library-result").hidden = !result;
-  if (result) {
-    $("library-result-heading").textContent = result[1];
-    loadImage($("library-result"), libraryImage(name, result[0]));
-  }
-  $("library-field").hidden = entry.kind !== "light";
-  if (entry.kind === "light") showChart(name, entry.chart, changed);
+  const light = entry.kind === "light";
+  stackUrl = result ? libraryImage(name, result[0]) : null;
+  // A light series keeps the place of its stack, where Locate shows what it finds
+  $("library-result-heading").hidden = $("library-result").hidden = !result && !light;
+  $("library-result-heading").textContent = result ? result[1] : "Stack";
+  $("library-chart-section").hidden = $("library-locate").hidden = !light;
+  if (light) showChart(name, entry.chart, changed);
+  // Once a target is located, its image stays until it is located again or cleared
+  if (changed || !located) showStack();
   const rows = entry.frame_names.map((frame, index) => {
     const tr = document.createElement("tr");
     tr.className = frame === frameShown ? "series selected" : "series";
@@ -989,13 +993,15 @@ function loadImage(view, url) {
 }
 
 // A light series' chart is drawn when it has none, or one older than its image, while a spinner shows
+function showStack() {
+  located = false;
+  if (stackUrl) loadImage($("library-result"), stackUrl);
+  else message($("library-result"), "No stack yet.");
+}
+
 function showChart(name, state, changed) {
   chartCurrent = state === "current";
-  if (changed) {
-    $("locate-result").textContent = "";
-    $("locate-view").hidden = true;
-  }
-  updateLocate();
+  if (changed) $("locate-result").textContent = "";
   if (state === null) message($("library-chart"), "No frames to chart yet.");
   else if (chartCurrent) loadImage($("library-chart"), libraryImage(name, `${name}-chart.png`));
   else if (chartFailed.has(name)) message($("library-chart"), `Could not chart ${name}: ${chartFailed.get(name)}`);
@@ -1007,32 +1013,34 @@ function showChart(name, state, changed) {
   }
 }
 
-function updateLocate() {
-  $("locate-start").disabled = !chartCurrent;
-  $("locate-query").placeholder = chartCurrent ? "M31, Vega, Jupiter, Vesta" : "Once the chart is drawn";
-}
-
+// Locate shows the image with the target circled in place of the stack, which an empty search brings back
 async function locate() {
   const query = $("locate-query").value.trim();
-  if (!query || !chartCurrent) return;
   const name = librarySelected;
+  if (!query) {
+    $("locate-result").textContent = "";
+    showStack();
+    return;
+  }
+  if (!chartCurrent) {
+    $("locate-result").textContent = "Locate uses the chart's plate solution, so it works once the chart is drawn.";
+    return;
+  }
   $("locate-start").disabled = true;
   $("locate-result").textContent = `Looking for ${query}…`;
-  $("locate-view").hidden = false;
-  waiting($("locate-view"));
+  waiting($("library-result"));
   const result = await post("/api/library/locate", {series: name, query});
-  updateLocate();
+  $("locate-start").disabled = false;
   if (librarySelected !== name) return;
-  if (!result || result.error) {
-    $("locate-result").textContent = "";
-    $("locate-view").hidden = true;
-  } else if (result.inside) {
+  if (result?.inside) {
+    located = true;
     $("locate-result").textContent = `${result.name} is in the image, at pixel ${result.x}, ${result.y}.`;
-    loadImage($("locate-view"), result.image);
-  } else {
-    $("locate-result").textContent = `${result.name} is outside the image, ${result.away}° from its middle.`;
-    $("locate-view").hidden = true;
+    loadImage($("library-result"), result.image);
+    return;
   }
+  $("locate-result").textContent = !result || result.error ? ""
+    : `${result.name} is outside the image, ${result.away}° from its middle.`;
+  showStack();
 }
 
 function setupLibrary() {

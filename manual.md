@@ -440,7 +440,8 @@ shown, and again once a newer stack is made, by plate-solving the stack or else
 the middle frame. The solution is kept beside the image, as `.new`, so it is
 only solved once. Locate then tells whether a star, deep-sky object or Solar
 System body is in the image, at the time of the series, and shows the image
-with it circled, or how far it is from the image.
+with it circled in place of the stack, or how far it is from the image. An
+empty search shows the stack again.
 
 The library is `library.toml` in the directory the server runs in, with a
 section per series directory describing its frames from their EXIF data:
