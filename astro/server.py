@@ -25,14 +25,17 @@ from matplotlib.figure import Figure
 import numpy as np
 
 from astro import capture as capture_command, center, convert, focus, stack, visible, weather
-from astro.capture import DEFAULTS as CAPTURE_DEFAULTS, KINDS, TARGETS, capture_series, series_directory
+from astro.capture import (
+    CAMERA_SETTINGS, DEFAULTS as CAPTURE_DEFAULTS, KINDS, TARGETS, capture_series, series_directory,
+)
 from astro.lib.camera import capture, display_limits, live_preview, move_focus, stack_display_limits
 from astro.lib.catalog import AmbiguousObject
 from astro.lib.config import (
     SOLVE, add_observer_arguments, camera_profile, camera_timezone, command_settings, observer_location, solve_scale,
 )
 from astro.locate import PlateSolveError
-from astro.lib.gphoto import ENGLISH, FOCUS_STEPS, camera_lock
+from astro.lib.gphoto import ENGLISH, FOCUS_STEPS, camera_lock, choice_label, parse_config
+from astro.lib import library
 from astro.lib.livestack import LiveStack
 from astro.lib.localtime import parse_local_time
 from astro.lib.system import CpuUsage, acpi_temperature, memory_percent
@@ -53,6 +56,8 @@ PREVIEW_WIDTH = 1600
 SAVE_INTERVAL = 60
 # Series directories as capture names them, with a number added for a second series in the same minute
 SERIES = re.compile(r"\d{8}-\d{4}-(light|dark|flat)(-\d+)?")
+# Besides a series name, darks and flats may come from the library, which picks the masters that suit the lights
+CALIBRATION_CHOICES = ("library", "none")
 # What the Visible tab lists unless asked otherwise, as the visible command does
 VISIBLE_DEFAULTS = {"limit": 10.0, "min_altitude": 10.0}
 
@@ -72,18 +77,24 @@ class Stopped(Exception):
 class Hub:
     """Send events to every connected browser, keeping the latest of each kind for browsers that connect later."""
 
-    def __init__(self):
+    def __init__(self, send_logs=True):
         self.lock = threading.Lock()
         self.clients = set()
         self.latest = {}
         self.logs = deque(maxlen=200)
+        # The server console has every log line, so browsers only get them for debugging
+        self.send_logs = send_logs
 
     def publish(self, kind, /, **data):
         event = {"type": kind, "time": time.time(), **data}
         with self.lock:
             if kind == "log":
                 self.logs.append(event)
+                if not self.send_logs:
+                    return
             elif kind not in TRANSIENT:
+                # Replayed in the order they last happened, so a failed stack comes after the older stack it follows
+                self.latest.pop(kind, None)
                 self.latest[kind] = event
             for client in self.clients:
                 try:
@@ -102,7 +113,7 @@ class Hub:
         client = queue.Queue(maxsize=200)
         with self.lock:
             self.clients.add(client)
-            return client, [*self.latest.values(), *self.logs]
+            return client, [*self.latest.values(), *(self.logs if self.send_logs else ())]
 
     def unsubscribe(self, client):
         with self.lock:
@@ -189,6 +200,7 @@ class Jobs:
             self.thread.start()
 
     def _run(self, name, function, stop):
+        failure = {}
         try:
             function(stop)
         except Stopped:
@@ -197,12 +209,13 @@ class Jobs:
         except (Exception, SystemExit) as exc:
             message = error_text(exc)
             self.hub.log(f"{name.capitalize()} failed: {message}")
-            self.hub.publish("error", message=message)
+            # Kept with the job's end, so a page that connects later still learns of it, until the next job starts
+            failure = {"failed": name, "error": message}
         finally:
             with self.lock:
                 if self.thread is threading.current_thread():
                     self.name = None
-            self.hub.publish(self.event, name=None)
+            self.hub.publish(self.event, name=None, **failure)
 
     def stop(self):
         with self.lock:
@@ -242,6 +255,23 @@ def camera_status():
         return None, None
     values = [line.split(":", 1)[1].strip() for line in result.stdout.splitlines() if line.startswith("Current:")]
     return (values + [None, None])[:2]
+
+
+def camera_choices():
+    """Return the connected camera's (index, label) choices for each capture setting, or None when unknown."""
+    command = ["gphoto2"]
+    for name in CAMERA_SETTINGS:
+        command += ["--get-config", name]
+    # A camera that lacks one setting fails the whole command, so these are read apart from the status
+    try:
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ENGLISH,
+                                timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    settings = parse_config(result.stdout)
+    if result.returncode or len(settings) != len(CAMERA_SETTINGS):
+        return None
+    return {name: choices for name, (_, choices) in zip(CAMERA_SETTINGS, settings)}
 
 
 def render(draw, size):
@@ -296,8 +326,9 @@ def preview_file(path):
 class App:
     def __init__(self, focus_settings, camera=None, radius=None, status_interval=STATUS_INTERVAL,
                  center_settings=None, observer=None, timezone=None, scale=None, capture_settings=None, root=None,
-                 stack_settings=None):
-        self.hub = Hub()
+                 stack_settings=None, debug=False):
+        self.debug = debug
+        self.hub = Hub(send_logs=debug)
         self.images = Images()
         self.jobs = Jobs(self.hub)
         self.focus_settings = focus_settings
@@ -310,6 +341,8 @@ class App:
         self.status_interval = status_interval
         self.closing = threading.Event()
         self.status_wanted = threading.Event()
+        # The camera's choices for each capture setting, read with its status, or None while no camera answers
+        self.choices = None
         default_target = "card" if camera is None else camera.capture_target
         self.capture_settings = capture_settings or {
             kind: {**CAPTURE_DEFAULTS, **capture_command.KIND_DEFAULTS.get(kind, {}), "target": default_target}
@@ -323,6 +356,11 @@ class App:
         # Stacking only uses the computer, so it runs beside camera jobs rather than instead of them
         self.stacking = Jobs(self.hub, event="stacking")
         self.series_lock = threading.Lock()
+        # library.toml is read and written from the capture, stacking and request threads
+        self.library_lock = threading.Lock()
+        self.master_lock = threading.Lock()
+        # The series being captured, which library.toml describes once it ends
+        self.capturing = None
         self.series = None
         self.live = None
         self.saved = 0.0
@@ -355,6 +393,7 @@ class App:
             "targets": list(TARGETS),
             "zooms": ZOOMS,
             "steps": FOCUS_STEPS,
+            "debug": self.debug,
         }
 
     # Status
@@ -387,6 +426,39 @@ class App:
             # The camera is in use, so keep what was last known of it
             model, battery = previous.get("camera"), previous.get("battery")
         self.hub.publish("status", camera=model, battery=battery, busy=busy)
+        if not busy:
+            # The aperture choices change with the lens, so they are read again with every status
+            choices = None
+            if model is not None and camera_lock.acquire(blocking=False):
+                try:
+                    choices = camera_choices()
+                finally:
+                    camera_lock.release()
+            if choices != self.choices or "choices" not in self.hub.latest:
+                self.choices = choices
+                self.publish_choices()
+
+    def publish_choices(self):
+        """Send the camera's labels for each setting, and the defaults of each tab as labels, without indexes."""
+        choices = self.choices
+        settings = None if choices is None else {name: [label for _, label in choices[name]] for name in choices}
+
+        def labeled(values, keys):
+            # A value the camera does not offer is sent as configured, and refused if it is chosen
+            return {key: values[key] if choices is None or values[key] is None
+                    else choice_label(values[key], choices[key]) or values[key] for key in keys}
+
+        self.hub.publish(
+            "choices", settings=settings,
+            capture={kind: {**values, **labeled(values, CAMERA_SETTINGS)} for kind, values in self.capture_settings.items()},
+            focus=labeled(self.focus_settings, ("iso", "shutterspeed")),
+            center=labeled(self.center_settings, ("iso", "shutterspeed")),
+        )
+
+    def refresh_camera(self, body):
+        """Read the camera's status and choices again soon, as after changing the lens."""
+        self.status_wanted.set()
+        return {"ok": True}
 
     # Focus
 
@@ -399,8 +471,11 @@ class App:
         if live:
             self.need_live_view()
         zoom = choice(body, "zoom", ZOOMS, 5)
-        iso = text(body, "iso", self.focus_settings["iso"])
+        iso = self.camera_setting("iso", text(body, "iso", self.focus_settings["iso"]))
+        # Live view does not use the shutter speed, so only RAW captures need one the camera offers
         shutterspeed = text(body, "shutterspeed", self.focus_settings["shutterspeed"])
+        if not live:
+            shutterspeed = self.camera_setting("shutterspeed", shutterspeed)
         interval = number(body, "interval", 1, minimum=0)
         self.jobs.start("focus", lambda stop: self.focus_loop(stop, live, zoom, iso, shutterspeed, interval))
         return {"ok": True}
@@ -435,7 +510,7 @@ class App:
         step = choice(body, "step", FOCUS_STEPS, 2)
         samples = integer(body, "samples", 3, minimum=1)
         zoom = choice(body, "zoom", ZOOMS, 5)
-        iso = text(body, "iso", self.focus_settings["iso"])
+        iso = self.camera_setting("iso", text(body, "iso", self.focus_settings["iso"]))
         self.jobs.start("autofocus", lambda stop: self.autofocus(stop, span, step, zoom, iso, samples))
         return {"ok": True}
 
@@ -495,8 +570,7 @@ class App:
         else:
             ra = dec = None
         settings = {
-            "shutterspeed": text(body, "shutterspeed", self.center_settings["shutterspeed"]),
-            "iso": text(body, "iso", self.center_settings["iso"]),
+            key: self.camera_setting(key, text(body, key, self.center_settings[key])) for key in ("shutterspeed", "iso")
         }
         loop = bool(body.get("loop", False))
         try:
@@ -542,7 +616,8 @@ class App:
         settings = {
             "frames": integer(body, "frames", defaults["frames"], minimum=1),
             # The camera needs every setting for a series, so an empty field falls back to the configured one
-            **{key: text(body, key, defaults[key]) or defaults[key] for key in ("iso", "aperture", "shutterspeed")},
+            **{key: self.camera_setting(key, text(body, key, defaults[key]) or defaults[key])
+               for key in CAMERA_SETTINGS},
             "target": choice(body, "target", tuple(TARGETS), defaults["target"]),
         }
         directory = self.root / series_directory(kind)
@@ -554,6 +629,19 @@ class App:
         self.jobs.start("capture", lambda stop: self.capture(stop, directory, kind, settings))
         return {"ok": True, "directory": directory.name}
 
+    def camera_setting(self, key, value):
+        """Return a camera setting by its label, from a label or a gphoto2 index, when the camera's choices are known.
+
+        None, which leaves the camera's current setting, stays None.
+        """
+        choices = (self.choices or {}).get(key)
+        if not choices or value is None:
+            return value
+        label = choice_label(value, choices)
+        if label is None:
+            raise RequestError(f"{key} {value} is not one of the camera's choices: {', '.join(l for _, l in choices)}")
+        return label
+
     def capture(self, stop, directory, kind, settings):
         with self.series_lock:
             self.series = {
@@ -561,13 +649,15 @@ class App:
                 "target": settings["target"], "frames": [],
             }
         self.publish_series()
+        self.capturing = directory.name
         if settings["target"] == "card":
             self.hub.log("The series is downloaded once every frame is taken, and cannot be stopped before")
         try:
             capture_series(directory, settings, log=self.hub.log, stop=stop,
                            on_frame=lambda path: self.frame_captured(path, directory, kind))
         finally:
-            # Once its frames are processed, the series' stack is saved
+            self.capturing = None
+            # Once its frames are processed, the series' stack and master are saved and it is described in the library
             self.processing.put((directory,))
 
     def frame_captured(self, path, directory, kind):
@@ -595,6 +685,9 @@ class App:
                 return
             if len(item) == 1:
                 self.save_stack(item[0])
+                self.series_master(item[0])
+                # Last, once nothing else writes into the series, so its time in the library is the final one
+                self.record_series(item[0].name)
                 continue
             path, directory, kind, row = item
             try:
@@ -689,7 +782,7 @@ class App:
         """Return the FITS frames of a series directory picked in the page, refusing any other path."""
         if name not in self.directories()[kind]:
             raise RequestError(f"No {kind} series named {name}")
-        return sorted(path for path in (self.root / name).glob("*.fit") if not path.name.endswith("-stack.fit"))
+        return sorted(path for path in (self.root / name).glob("*.fit") if library.is_frame(path))
 
     def unconverted(self, name):
         """Return the RAW files of a series directory that have no FITS frame yet."""
@@ -706,45 +799,52 @@ class App:
         if not isinstance(lights, str):
             raise RequestError("Choose a light series")
         self.check_series(lights, "light")
-        darks = body.get("darks", "none")
-        flats = body.get("flats", "none")
+        darks = body.get("darks", "library")
+        flats = body.get("flats", "library")
         if not isinstance(darks, str) or not isinstance(flats, str):
-            raise RequestError("darks and flats must be series names, none, or library for darks")
-        if darks not in ("none", "library"):
-            self.check_series(darks, "dark")
-        if flats != "none":
-            self.check_series(flats, "flat")
+            raise RequestError("darks and flats must be series names, library, or none")
+        for name, kind in ((darks, "dark"), (flats, "flat")):
+            if name not in CALIBRATION_CHOICES:
+                self.check_series(name, kind)
         rgb = bool(body.get("rgb", False))
         deband = number(body, "deband", self.stack_settings["deband"], minimum=0)
         if deband > 1:
             raise RequestError("deband must be from 0 to 1")
-        options = {"dark_library": darks == "library", "rgb": rgb, "deband": deband}
+        options = {"rgb": rgb, "deband": deband}
         self.stacking.start("stacking", lambda stop: self.calibrated_stack(lights, darks, flats, options))
         return {"ok": True}
 
-    def calibrated_stack(self, lights, darks, flats, options):
-        directory = self.root / lights
-        calibration = [text for text in (
-            "the library's dark" if darks == "library" else None if darks == "none" else f"darks from {darks}",
-            None if flats == "none" else f"flats from {flats}",
-            f"deband {options['deband']:g}" if options["deband"] else None,
-        ) if text]
-        self.hub.log(f"Stacking {lights}" + (f" with {' and '.join(calibration)}" if calibration else ""))
-        start = time.monotonic()
-        last = {"stage": None, "time": 0.0}
+    def read_library(self):
+        """Return library.toml, describing the series it lacks or that changed, except one still being captured.
 
-        def progress(stage, done, total):
-            now = time.monotonic()
-            # Rows are combined many times a second; a browser needs a few updates a second at most
-            if stage == last["stage"] and done < total and now - last["time"] < 0.5:
-                return
-            last.update(stage=stage, time=now)
-            self.hub.publish("stack_progress", directory=lights, stage=stage, done=done, total=total,
-                             elapsed=round(now - start, 1))
+        A series that cannot be read is reported and left out, so it cannot stop a stack of the others.
+        """
+        problems = []
+        with self.library_lock:
+            entries = library.update(self.root, skip=() if self.capturing is None else (self.capturing,),
+                                     problems=problems)
+        for name, message in problems:
+            self.hub.log(f"Could not describe {name} in {library.NAME}: {message}")
+        return entries
 
+    def fill_library(self):
+        """Describe in library.toml the series it lacks, such as those captured before the server started."""
+        try:
+            self.read_library()
+        except (OSError, ValueError) as exc:
+            self.hub.log(f"Could not update {library.NAME}: {error_text(exc)}")
+
+    def record_series(self, name):
+        """Describe a series that just ended in library.toml."""
+        try:
+            with self.library_lock:
+                library.record(self.root, name)
+        except (OSError, ValueError) as exc:
+            self.hub.log(f"Could not add {name} to {library.NAME}: {error_text(exc)}")
+
+    def convert_series(self, series, progress):
+        """Convert the RAW files without a FITS frame in each (name, kind) series, refusing one left with no frame."""
         # Series captured outside the server only have their RAW files
-        series = [(lights, "light")] + [(name, kind) for name, kind in ((darks, "dark"), (flats, "flat"))
-                                        if name not in ("none", "library")]
         raw = [path for name, _ in series for path in self.unconverted(name)]
         if raw:
             self.hub.log(f"Converting {len(raw)} RAW files to FITS")
@@ -759,15 +859,100 @@ class App:
         for name, kind in series:
             if not self.series_frames(name, kind):
                 raise ValueError(f"No usable frames in {name}")
-        dark_files = self.series_frames(darks, "dark") if darks not in ("none", "library") else []
-        flat_files = self.series_frames(flats, "flat") if flats != "none" else []
-        stack.stack_directory(directory, progress=progress, dark_files=dark_files, flat_files=flat_files, **options)
+
+    def calibration_master(self, name, kind, progress=stack.no_progress):
+        """Return the master of a dark or flat series, combining its frames first when they are newer."""
+        # A series that just ended and a calibrated stack may both want the same master
+        with self.master_lock:
+            path = library.master_path(self.root, name)
+            frames = self.series_frames(name, kind)
+            if self.master_is_current(path, frames):
+                return path
+            combine = stack.master_dark if kind == "dark" else stack.master_flat
+            data, metadata = combine(frames, progress)
+            stack.write_master(path, data, metadata, frames)
+            self.hub.log(f"Saved the master {kind} of {name} as {name}/{path.name}")
+            return path
+
+    @staticmethod
+    def master_is_current(path, frames):
+        """Tell whether a master was combined from exactly these frames, none of them changed since."""
+        if not path.exists() or stack.master_sources(path) != {frame.name for frame in frames}:
+            return False
+        made = path.stat().st_mtime
+        return all(frame.stat().st_mtime <= made for frame in frames)
+
+    def series_master(self, directory):
+        """Combine the master of a dark or flat series once its frames are converted, ready for the library."""
+        kind = library.kind(directory.name)
+        if kind not in library.MASTERS:
+            return
+        # The series may have been moved or emptied meanwhile, which must not stop the frames that follow
+        try:
+            if self.series_frames(directory.name, kind):
+                self.calibration_master(directory.name, kind)
+        except Exception as exc:
+            self.hub.log(f"Could not combine the master {kind} of {directory.name}: {error_text(exc)}")
+
+    def calibrated_stack(self, lights, darks, flats, options):
+        directory = self.root / lights
+        start = time.monotonic()
+        last = {"stage": None, "time": 0.0}
+
+        def progress(stage, done, total):
+            now = time.monotonic()
+            # Rows are combined many times a second; a browser needs a few updates a second at most
+            if stage == last["stage"] and done < total and now - last["time"] < 0.5:
+                return
+            last.update(stage=stage, time=now)
+            self.hub.publish("stack_progress", directory=lights, stage=stage, done=done, total=total,
+                             elapsed=round(now - start, 1))
+
+        self.convert_series([(lights, "light")] + [(name, kind) for name, kind in ((darks, "dark"), (flats, "flat"))
+                                                   if name not in CALIBRATION_CHOICES], progress)
+
+        # The library picks the masters that suit the lights, and none when it has none
+        requested = {"dark": darks, "flat": flats}
+        chosen = dict(requested)
+        unmatched = []
+        if "library" in chosen.values():
+            try:
+                entries = self.read_library()
+            except (OSError, ValueError) as exc:
+                # An unreadable library.toml leaves the stack without calibration rather than without a stack
+                self.hub.log(f"Could not read {library.NAME}: {error_text(exc)}")
+                entries = {}
+            light = entries.get(lights, {})
+            for kind, name in chosen.items():
+                if name == "library":
+                    match = library.find(self.root, entries, kind, light)
+                    chosen[kind] = match or "none"
+                    if match is None:
+                        unmatched.append(kind)
+                        self.hub.log(f"No {kind} in the library suits {lights}, so it is stacked without one")
+                    else:
+                        self.hub.log(f"Using the master {kind} of {match} from the library")
+            # RAW files added to a series the library picked are converted too, so its master is combined again
+            self.convert_series([(chosen[kind], kind) for kind in chosen
+                                 if requested[kind] == "library" and chosen[kind] != "none"], progress)
+        calibration = [text for text in (
+            None if chosen["dark"] == "none" else f"darks from {chosen['dark']}",
+            None if chosen["flat"] == "none" else f"flats from {chosen['flat']}",
+            f"deband {options['deband']:g}" if options["deband"] else None,
+        ) if text]
+        self.hub.log(f"Stacking {lights}" + (f" with {' and '.join(calibration)}" if calibration else ""))
+        masters = {kind: None if name == "none" else self.calibration_master(name, kind, progress)
+                   for kind, name in chosen.items()}
+        stack.stack_directory(directory, progress=progress, dark_master=masters["dark"],
+                              flat_master=masters["flat"], **options)
         prefix = f"{directory.name}-rgb" if options["rgb"] else directory.name
         png = directory / f"{prefix}-stack.png"
         image = self.images.put("calibrated", preview_file(png))
         self.hub.log(f"Saved {prefix}-stack.fit and .png in {lights}")
         self.hub.publish("calibrated", directory=lights, file=f"{prefix}-stack.fit", image=image,
-                         darks=darks, flats=flats, rgb=options["rgb"], deband=options["deband"])
+                         darks=chosen["dark"], flats=chosen["flat"], rgb=options["rgb"], deband=options["deband"],
+                         library=[kind for kind, name in (("dark", darks), ("flat", flats)) if name == "library"],
+                         unmatched=unmatched)
 
     # Weather and visible bodies
 
@@ -964,6 +1149,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/capture/start": self.app.capture_start,
             "/api/stack/start": self.app.stack_start,
             "/api/stop": self.app.stop,
+            "/api/camera/refresh": self.app.refresh_camera,
         }
         route = routes.get(urlsplit(self.path).path)
         try:
@@ -1038,6 +1224,7 @@ def main():
     )
     parser.add_argument("--host", help="Address to listen on (default: 0.0.0.0, every network interface)")
     parser.add_argument("--port", type=int, help="Port to listen on (default: 8000)")
+    parser.add_argument("--debug", action="store_true", help="Show the server's log in the page")
     add_observer_arguments(parser, required=False, note=", for the Center tab")
     args = parser.parse_args()
     # Everything the server and the commands it runs print, from any thread, is dated
@@ -1068,7 +1255,7 @@ def main():
 
     app = App(focus_settings, camera, center_settings=center_settings, observer=observer,
               timezone=camera_timezone(parser), scale=solve_scale(parser), capture_settings=capture_defaults,
-              stack_settings=stack.stack_settings(parser))
+              stack_settings=stack.stack_settings(parser), debug=args.debug)
     # From now on, what the server and the commands it runs print also reaches the page's log
     sys.stdout.hub = sys.stderr.hub = app.hub
     try:
@@ -1077,6 +1264,7 @@ def main():
         raise SystemExit(f"Cannot listen on {host}:{port}: {exc}") from exc
     threading.Thread(target=app.watch_status, daemon=True).start()
     threading.Thread(target=app.watch_system, daemon=True).start()
+    threading.Thread(target=app.fill_library, daemon=True).start()
     print(f"Listening on http://{address(host)}:{port}/", flush=True)
     try:
         server.serve_forever()

@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,7 +15,7 @@ import numpy as np
 from astropy.io import fits
 
 from astro import center, convert, server, visible, weather
-from astro.lib import camera, gphoto
+from astro.lib import camera, gphoto, library
 from astro.locate import PlateSolveError
 from tests.test_cameras import FakeCamera
 from tests.test_localtime import local_time_zone
@@ -104,6 +105,23 @@ class ServerTests(ServerCase):
         self.assertIsNone(self.latest("job")["name"])
         self.assertTrue(any("--capture-preview" in command and "eoszoom=5" in command for command in self.fake.commands))
 
+    def test_log_lines_reach_browsers_only_when_debugging(self):
+        _, _, body = self.get("/api/config")
+        self.assertFalse(json.loads(body)["debug"])
+        self.app.hub.log("hidden")
+        client, backlog = self.app.hub.subscribe()
+        self.addCleanup(self.app.hub.unsubscribe, client)
+        self.app.hub.log("hidden too")
+        self.assertNotIn("log", [event["type"] for event in backlog])
+        self.assertTrue(client.empty())
+        # The server keeps them all the same
+        self.assertEqual([event["text"] for event in self.app.hub.logs][-2:], ["hidden", "hidden too"])
+        debug = server.App({"shutterspeed": "1/4", "iso": None}, debug=True)
+        self.addCleanup(debug.close, 10)
+        self.assertTrue(debug.config()["debug"])
+        debug.hub.log("shown")
+        self.assertEqual([event["text"] for event in debug.hub.subscribe()[1] if event["type"] == "log"], ["shown"])
+
     def test_drive_buttons_move_the_lens(self):
         status, _ = self.post("/api/focus/move", {"steps": 2, "size": 3})
         self.assertEqual(status, 200)
@@ -176,8 +194,26 @@ class ServerTests(ServerCase):
             self.post("/api/focus/auto", {"span": 2})
             self.app.jobs.join(timeout=30)
         self.assertEqual(self.app.hub.logs[-1]["text"], "Autofocus failed: Error: No camera found.")
+        # The failure stays with the job's end for pages that connect later, until the next job starts
+        job = self.latest("job")
+        self.assertEqual((job["name"], job["failed"], job["error"]), (None, "autofocus", "Error: No camera found."))
+        with patch.object(gphoto.subprocess, "run", side_effect=self.fake):
+            self.post("/api/focus/start", {"live": True, "interval": 0.2})
+            self.wait_for(lambda: self.latest("job")["name"] == "focus")
+            self.assertNotIn("error", self.latest("job"))
+            self.post("/api/stop")
+            self.app.jobs.join(timeout=30)
+
+    def test_events_are_replayed_in_the_order_they_last_happened(self):
+        hub = server.Hub()
+        hub.publish("stacking", name="stacking")
+        hub.publish("calibrated", file="old-stack.fit")
+        hub.publish("stacking", name=None, failed="stacking", error="No usable frames")
+        _, backlog = hub.subscribe()
+        self.assertEqual([event["type"] for event in backlog], ["calibrated", "stacking"])
 
     def test_events_stream_replays_the_latest_state(self):
+        self.app.hub.send_logs = True
         self.app.hub.publish("status", camera="Canon EOS 600D", battery="75%", busy=False)
         self.app.hub.publish("error", message="old")
         self.app.hub.log("hello")
@@ -425,6 +461,39 @@ class CaptureServerTests(ServerCase):
             _, content_type, image = self.get(self.latest(kind)["image"])
             self.assertTrue(image.startswith(b"\x89PNG"))
 
+    def test_a_series_is_described_in_the_library_once_it_ends(self):
+        exif = {"Image Model": "Canon EOS 600D", "EXIF ExposureTime": "5", "EXIF ISOSpeedRatings": "1600"}
+        with patch.object(library, "read_tags", return_value=exif):
+            directory = self.run_series(frames=2)
+        section = self.wait_for(lambda: library.load(self.app.root).get(directory.name))
+        # Described once its frames are converted and its live stack saved, so its time is the final one
+        self.assertEqual(section.pop("updated"), library.changed_at(directory))
+        self.assertEqual(section,
+                         {"camera": "Canon EOS 600D", "shutter": "5", "iso": 1600})
+
+    def test_a_dark_series_keeps_its_master_once_it_ends(self):
+        directory = self.run_series(frames=3, kind="dark")
+        self.wait_for(lambda: (directory / "dark.fit").exists())
+        self.assertEqual(fits.getheader(directory / "dark.fit")["NDARKS"], 3)
+        self.assertIn(f"Saved the master dark of {directory.name} as {directory.name}/dark.fit",
+                      [event["text"] for event in self.app.hub.logs])
+
+    def test_the_frame_worker_outlives_a_series_moved_before_its_master(self):
+        # The end of a dark series whose directory is gone, as when moved away before its frames were processed
+        self.app.processing.put((self.app.root / "20261127-2300-dark",))
+        self.wait_for(lambda: self.app.processing.empty())
+        time.sleep(0.2)
+        self.assertTrue(self.app.processor.is_alive())
+        self.assertTrue(any(event["text"].startswith("Could not combine the master dark of 20261127-2300-dark")
+                            for event in self.app.hub.logs))
+
+    def test_a_master_that_cannot_be_combined_is_reported(self):
+        # These frames lack the RAW black level that flats need
+        directory = self.run_series(frames=2, kind="flat")
+        message = f"Could not combine the master flat of {directory.name}: "
+        self.wait_for(lambda: any(event["text"].startswith(message) for event in self.app.hub.logs))
+        self.assertFalse((directory / "flat.fit").exists())
+
     def test_stop_ends_the_series_after_the_current_frame(self):
         self.post("/api/capture/start", {"frames": 50})
         self.captured.wait(30)
@@ -482,6 +551,78 @@ class CaptureServerTests(ServerCase):
         self.wait_for(lambda: (directory / f"{directory.name}-live-stack.fit").exists())
         self.assertEqual([row["status"] for row in self.latest("series")["frames"]], ["stacked", "stacked"])
 
+    # Index 50 is the flat frames' default shutter speed, which gphoto2 takes as an index for want of a label
+    SHUTTER_SPEEDS = ["bulb", "30", "15", "8", "5"] + [f"1/{1000 + n}" for n in range(55)]
+    SHUTTER_SPEEDS[50] = "1/2000"
+    CHOICES = {
+        "iso": ["Auto", "100", "400", "800", "1600", "3200"],
+        "aperture": ["4", "4.5", "5", "5.6"],
+        "shutterspeed": SHUTTER_SPEEDS,
+    }
+
+    def answer_with_choices(self, command, **kwargs):
+        names = [command[i + 1] for i, option in enumerate(command) if option == "--get-config"]
+        output = ""
+        for name in names:
+            current = {"cameramodel": "Canon EOS 600D", "batterylevel": "75%"}.get(name, "")
+            choices = "".join(f"Choice: {index} {label}\n" for index, label in enumerate(self.CHOICES.get(name, [])))
+            output += f"Label: {name}\nType: RADIO\nCurrent: {current}\n{choices}END\n"
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    def read_choices(self):
+        with patch.object(gphoto.subprocess, "run", side_effect=self.answer_with_choices):
+            self.app.check_status()
+        return self.latest("choices")
+
+    def test_the_camera_choices_and_defaults_are_published_as_labels(self):
+        choices = self.read_choices()
+        self.assertEqual(choices["settings"], self.CHOICES)
+        self.assertEqual({key: choices["capture"]["light"][key] for key in ("iso", "aperture", "shutterspeed")},
+                         {"iso": "800", "aperture": "4", "shutterspeed": "5"})
+        self.assertEqual(choices["capture"]["flat"]["shutterspeed"], "1/2000")
+        self.assertEqual(choices["capture"]["light"]["frames"], 20)
+
+    def test_a_series_is_taken_with_the_labels_of_the_camera_choices(self):
+        self.read_choices()
+        self.run_series(frames=1, kind="flat", aperture="5.6")
+        self.assertEqual((self.settings["iso"], self.settings["aperture"], self.settings["shutterspeed"]),
+                         ("800", "5.6", "1/2000"))
+        status, result = self.post("/api/capture/start", {"iso": "12800"})
+        self.assertEqual(status, 400)
+        self.assertIn("iso 12800 is not one of the camera's choices: Auto, 100, 400", result["error"])
+
+    def test_without_a_camera_settings_are_passed_as_configured(self):
+        with patch.object(server, "camera_status", return_value=(None, None)):
+            self.app.check_status()
+        self.assertEqual(self.latest("choices")["settings"], None)
+        self.assertEqual(self.latest("choices")["capture"]["flat"]["shutterspeed"], "50")
+        self.run_series(frames=1, kind="flat")
+        self.assertEqual(self.settings["shutterspeed"], "50")
+
+    def test_focus_and_center_take_the_camera_choices_or_its_own_setting(self):
+        choices = self.read_choices()
+        # The focus shutter speed is not offered, so it is sent as configured; the center's 2 is an index
+        self.assertEqual(choices["focus"], {"iso": None, "shutterspeed": "1/4"})
+        self.assertEqual(choices["center"], {"iso": "3200", "shutterspeed": "15"})
+        with patch.object(self.app.jobs, "start") as start, patch.object(self.app, "focus_loop") as loop:
+            self.assertEqual(self.post("/api/focus/start", {"live": False, "iso": "1", "shutterspeed": ""})[0], 200)
+            start.call_args.args[1](None)
+            # Live view does not use the shutter speed, so one the camera does not offer is no reason to refuse it
+            self.assertEqual(self.post("/api/focus/start", {"live": True, "shutterspeed": "1/3"})[0], 200)
+        # An empty setting leaves the camera's own
+        self.assertEqual(loop.call_args.args[3:5], ("100", None))
+        for path, body in [("/api/focus/start", {"iso": "12800"}), ("/api/focus/auto", {"iso": "12800"}),
+                           ("/api/center/start", {"ra": 10, "dec": 20, "shutterspeed": "1/3"})]:
+            with self.subTest(path=path):
+                status, result = self.post(path, body)
+                self.assertEqual(status, 400)
+                self.assertIn("is not one of the camera's choices", result["error"])
+
+    def test_a_refresh_reads_the_camera_again(self):
+        self.app.status_wanted.clear()
+        self.assertEqual(self.post("/api/camera/refresh"), (200, {"ok": True}))
+        self.assertTrue(self.app.status_wanted.is_set())
+
     def test_capture_requests_are_validated(self):
         for body, message in [
             ({"kind": "bias"}, "kind must be one of light, dark, flat"),
@@ -497,13 +638,9 @@ class CaptureServerTests(ServerCase):
 class CalibratedStackTests(ServerCase):
     def setUp(self):
         super().setUp()
-        from astro.lib import darks
         from tests.test_calibration import raw_frame, series
         self.root = Path(tempfile.mkdtemp(prefix="astro-server-"))
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
-        patcher = patch.object(darks, "library_path", return_value=self.root / "library")
-        patcher.start()
-        self.addCleanup(patcher.stop)
         self.app.root = self.root
         for name in ("20261127-2100-light", "20261127-2200-light", "20261127-2130-dark", "20261127-2140-flat",
                      "20261127-2150-dark", "notes"):
@@ -514,7 +651,8 @@ class CalibratedStackTests(ServerCase):
             flat = self.root / "20261127-2140-flat" / f"flat{index}.fit"
             image = np.random.default_rng(index).normal(8000, 20, (240, 320)).astype(np.float32)
             fits.writeto(flat, image, fits.Header({"INSTRUME": "Canon EOS 600D", "ISO": 800, "BLACKLVL": 100.0,
-                                                   "WHITELEV": 16000}))
+                                                   "WHITELEV": 16000, "OBJECTIV": "EF-S18-55mm f/3.5-5.6",
+                                                   "FOCALLEN": 18.0, "FNUMBER": 4.0}))
 
     def stack(self, **body):
         status, result = self.post("/api/stack/start", {"lights": "20261127-2100-light", **body})
@@ -539,9 +677,71 @@ class CalibratedStackTests(ServerCase):
         _, _, image = self.get(event["image"])
         self.assertTrue(image.startswith(b"\x89PNG"))
         self.assertIsNone(self.latest("stacking")["name"])
-        # The master dark went into the library, for a later session without darks
-        self.stack(darks="library")
-        self.assertEqual(self.latest("calibrated")["darks"], "library")
+        # Each series kept its master, which the library then picks for the same lights
+        self.assertTrue((self.root / "20261127-2130-dark" / "dark.fit").is_file())
+        self.assertTrue((self.root / "20261127-2140-flat" / "flat.fit").is_file())
+        self.stack()
+        event = self.latest("calibrated")
+        self.assertEqual((event["darks"], event["flats"], event["library"], event["unmatched"]),
+                         ("20261127-2130-dark", "20261127-2140-flat", ["dark", "flat"], []))
+        header = fits.getheader(self.root / "20261127-2100-light" / event["file"])
+        self.assertTrue(header["DARKCOR"] and header["FLATCOR"])
+        self.assertIn("Master dark 20261127-2130-dark/dark.fit", str(header["HISTORY"]))
+        sections = library.load(self.root)
+        sections["20261127-2130-dark"].pop("updated")
+        self.assertEqual(sections["20261127-2130-dark"], {"camera": "Canon EOS 600D", "scope": "EF-S18-55mm f/3.5-5.6",
+                                                          "focal": 18, "shutter": "5", "aperture": 4, "iso": 800})
+        self.assertIn("20261127-2100-light", sections)
+
+    def test_raw_files_added_to_a_series_the_library_picks_are_converted(self):
+        from tests.test_calibration import raw_frame
+        darks = self.root / "20261127-2130-dark"
+        self.stack(darks="20261127-2130-dark")
+        os.utime(darks / "dark.fit", (1, 1))
+        (darks / "dark3.CR2").write_text("raw")
+        converted = []
+
+        def fake_convert(path, tz):
+            converted.append(path.name)
+            return raw_frame(path.parent, f"{path.stem}.fit", seed=3, dark=True)
+
+        # A real RAW file records what its FITS frames do, which describes the series again now that it changed
+        exif = {"Image Model": "Canon EOS 600D", "EXIF LensModel": "EF-S18-55mm f/3.5-5.6", "EXIF FocalLength": "18",
+                "EXIF ExposureTime": "5", "EXIF FNumber": "4", "EXIF ISOSpeedRatings": "800"}
+        with patch.object(convert, "convert", side_effect=fake_convert), \
+                patch.object(library, "read_tags", return_value=exif):
+            self.stack()
+        self.assertEqual(converted, ["dark3.CR2"])
+        self.assertEqual(self.latest("calibrated")["darks"], "20261127-2130-dark")
+        self.assertEqual(fits.getheader(darks / "dark.fit")["NDARKS"], 4)
+
+    def test_a_master_is_combined_again_once_a_frame_is_removed(self):
+        self.stack(darks="20261127-2130-dark")
+        (self.root / "20261127-2130-dark" / "dark2.fit").unlink()
+        self.stack(darks="20261127-2130-dark")
+        self.assertEqual(fits.getheader(self.root / "20261127-2130-dark" / "dark.fit")["NDARKS"], 2)
+
+    def test_a_damaged_series_or_library_does_not_stop_a_stack(self):
+        (self.root / "20261127-2150-dark" / "dark0.fit").write_text("not a FITS file")
+        self.stack()
+        self.assertEqual(self.latest("calibrated")["file"], "20261127-2100-light-stack.fit")
+        self.assertTrue(any(event["text"].startswith("Could not describe 20261127-2150-dark in library.toml")
+                            for event in self.app.hub.logs))
+        (self.root / library.NAME).write_text("[unfinished\n")
+        self.stack(deband=0.5)
+        self.assertEqual(self.latest("calibrated")["deband"], 0.5)
+        self.assertTrue(any(event["text"].startswith("Could not read library.toml") for event in self.app.hub.logs))
+
+    def test_a_master_is_combined_again_once_its_frames_are_newer(self):
+        from tests.test_calibration import raw_frame
+        self.stack(darks="20261127-2130-dark")
+        master = self.root / "20261127-2130-dark" / "dark.fit"
+        os.utime(master, (1, 1))
+        raw_frame(self.root / "20261127-2130-dark", "dark3.fit", seed=3, dark=True)
+        self.stack(darks="20261127-2130-dark")
+        self.assertEqual(fits.getheader(master)["NDARKS"], 4)
+        made = [event["text"] for event in self.app.hub.logs if event["text"].startswith("Saved the master dark")]
+        self.assertEqual(len(made), 2)
 
     def test_raw_files_without_fits_frames_are_converted_first(self):
         from tests.test_calibration import raw_frame
@@ -649,10 +849,14 @@ class CalibratedStackTests(ServerCase):
         _, _, image = self.get(event["image"])
         self.assertTrue(image.startswith(b"\x89PNG"))
 
-    def test_a_missing_library_dark_is_reported(self):
-        self.stack(darks="library")
-        self.assertIsNone(self.latest("calibrated"))
-        self.assertIn("No master dark for Canon EOS 600D at ISO 800 and 5 s", self.app.hub.logs[-1]["text"])
+    def test_without_a_suitable_master_the_library_stacks_without_one(self):
+        self.stack()
+        event = self.latest("calibrated")
+        self.assertEqual((event["darks"], event["flats"], event["unmatched"]), ("none", "none", ["dark", "flat"]))
+        header = fits.getheader(self.root / "20261127-2100-light" / event["file"])
+        self.assertNotIn("DARKCOR", header)
+        self.assertIn("No dark in the library suits 20261127-2100-light, so it is stacked without one",
+                      [event["text"] for event in self.app.hub.logs])
 
     def test_only_series_in_the_session_can_be_stacked(self):
         for body, message in [
