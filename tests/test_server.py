@@ -690,7 +690,11 @@ class CalibratedStackTests(ServerCase):
             converted.append(path.name)
             return raw_frame(path.parent, f"{path.stem}.fit", seed=3, dark=True)
 
-        with patch.object(convert, "convert", side_effect=fake_convert):
+        # A real RAW file records what its FITS frames do, which describes the series again now that it changed
+        exif = {"Image Model": "Canon EOS 600D", "EXIF LensModel": "EF-S18-55mm f/3.5-5.6", "EXIF FocalLength": "18",
+                "EXIF ExposureTime": "5", "EXIF FNumber": "4", "EXIF ISOSpeedRatings": "800"}
+        with patch.object(convert, "convert", side_effect=fake_convert), \
+                patch.object(library, "read_tags", return_value=exif):
             self.stack()
         self.assertEqual(converted, ["dark3.CR2"])
         self.assertEqual(self.latest("calibrated")["darks"], "20261127-2130-dark")

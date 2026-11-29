@@ -443,7 +443,8 @@ temperature = 18
 ```
 
 The server adds a section when a series ends, and for any series directory
-that lacks one, such as those taken with `capture`. The temperature is the
+that lacks one, such as those taken with `capture`. A series whose frames
+change afterwards is described again, replacing its section. The temperature is the
 median sensor temperature of the frames, when the camera records it.
 
 `--host ADDRESS`

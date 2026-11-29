@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -113,6 +114,22 @@ class FileTests(LibraryCase):
         # A series without frames yet waits for them
         self.assertEqual(sorted(entries), ["20261127-2130-flat", "20261127-2200-light"])
         self.assertEqual(entries["20261127-2130-flat"], {"camera": "edited by hand"})
+        self.assertEqual(library.load(self.root), entries)
+
+    def test_a_series_whose_frames_changed_is_described_again(self):
+        directory = self.series("20261127-2350-dark", raws=1)
+        with patch.object(library, "read_tags", return_value=tags(temperature="10 C")):
+            library.update(self.root)
+        self.assertEqual(library.load(self.root)["20261127-2350-dark"]["temperature"], 10)
+        # Unchanged frames are not read again
+        with patch.object(library, "read_tags", side_effect=AssertionError("read again")):
+            library.update(self.root)
+        (directory / "IMG_0001.CR2").write_text("raw")
+        written = (self.root / library.NAME).stat().st_mtime_ns
+        os.utime(directory, ns=(written + 10**9, written + 10**9))
+        with patch.object(library, "read_tags", return_value=tags(temperature="28 C")):
+            entries = library.update(self.root)
+        self.assertEqual(entries["20261127-2350-dark"]["temperature"], 28)
         self.assertEqual(library.load(self.root), entries)
 
     def test_a_series_that_ends_is_described_again(self):

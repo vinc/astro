@@ -167,21 +167,27 @@ def record(root, name):
 
 
 def update(root, skip=()):
-    """Add a section for each series directory that has frames but no section yet, and return the library.
+    """Describe each series directory that has frames but no section yet, or whose frames changed, and return the library.
 
+    Adding, removing or converting a frame changes its directory, so a series whose directory changed after
+    library.toml was last written is described again, keeping the temperature that picks its darks current.
     A series named in skip, still being captured, waits until it ends.
     """
     root = Path(root)
     library = load(root)
-    added = False
+    path = root / NAME
+    written = path.stat().st_mtime_ns if path.exists() else None
+    changed = False
     for directory in sorted(root.iterdir()) if root.is_dir() else []:
-        if directory.name in library or directory.name in skip or kind(directory.name) is None or not directory.is_dir():
+        if directory.name in skip or kind(directory.name) is None or not directory.is_dir():
+            continue
+        if directory.name in library and written is not None and directory.stat().st_mtime_ns <= written:
             continue
         section = describe(directory)
-        if section is not None:
+        if section is not None and library.get(directory.name) != section:
             library[directory.name] = section
-            added = True
-    if added:
+            changed = True
+    if changed:
         save(root, library)
     return library
 
