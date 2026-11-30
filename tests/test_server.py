@@ -1172,7 +1172,7 @@ class LibraryTabTests(ServerCase):
 
         def draw(outlines, output, **options):
             write_chart(output, options["metadata"])
-            self.drawn = options
+            self.drawn, self.drawn_to = options, Path(output)
 
         with patch.object(server, "solve_image", side_effect=solve) as solving, \
                 patch.object(server.chart, "render_image", return_value="pixels"), \
@@ -1183,6 +1183,9 @@ class LibraryTabTests(ServerCase):
             self.assertEqual(status, 200, result)
             self.app.charting.join(timeout=60)
         self.assertEqual(solving.call_args.args[0], stacked)
+        # Drawn under another name, then put in place whole
+        self.assertEqual(self.drawn_to.name, ".20261127-2200-light-chart.tmp.png")
+        self.assertFalse(self.drawn_to.exists())
         # The chart records the image it was drawn from, as it was when the chart began
         self.assertEqual(self.drawn["metadata"], {server.CHART_SOURCE: server.source_stamp(stacked)})
         # The image shows above the chart, which only outlines where it lies

@@ -1180,9 +1180,12 @@ class App:
             horizon, moon = chart.horizon_and_moon(self.observer, time)
             bodies = chart.solar_system(self.observer, time)
         output = self.root / name / f"{name}-chart.png"
+        # Drawn under another name first, so a server stopped meanwhile never leaves half a chart in its place
+        temporary = output.with_name(f".{name}-chart.tmp.png")
         # The image itself shows above the chart, so the chart only outlines where it lies
-        chart.draw_chart([chart.footprint(header)], output, horizon=horizon, moon=moon, bodies=bodies,
+        chart.draw_chart([chart.footprint(header)], temporary, horizon=horizon, moon=moon, bodies=bodies,
                          title=name, metadata={CHART_SOURCE: stamp})
+        temporary.replace(output)
         self.hub.log(f"Saved {output.name} in {name}")
         self.hub.publish("chart", series=name, file=output.name)
 
