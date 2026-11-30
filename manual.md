@@ -364,7 +364,7 @@ astro server [--host ADDRESS] [--port PORT] [--debug] [--latitude DEG --longitud
 Serves a web app for running the camera from a phone or laptop on the same
 network, and prints the address to open. The app runs one camera task at a
 time and shows what is running, the camera model, its battery level, the
-free disk space, and the computer's CPU and memory use and ACPI temperature. The Night button turns the page red to keep your eyes dark
+computer's CPU, memory and disk use in percent, and its ACPI temperature. The Night button turns the page red to keep your eyes dark
 adapted.
 
 The Weather tab shows the hourly forecast for the night like `weather`, with

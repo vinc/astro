@@ -271,7 +271,7 @@ class ServerTests(ServerCase):
         self.app.check_system(cpu, root)
         event = self.latest("system")
         self.assertEqual((event["cpu"], event["memory"], event["temperature"]), (50, 40, 36))
-        self.assertGreater(event["disk_free"], 0)
+        self.assertTrue(0 <= event["disk"] <= 100)
 
     def test_live_view_requests_are_refused_without_live_view(self):
         self.start(camera.CAMERAS["Canon EOS 20D"])

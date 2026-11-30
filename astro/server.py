@@ -4,6 +4,7 @@ import contextlib
 from datetime import datetime, timezone
 import io
 import json
+import math
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
@@ -46,7 +47,7 @@ DEFAULTS = {"host": "0.0.0.0", "port": "8000"}
 ZOOMS = (1, 5, 10)
 # Seconds between checks of the camera model and battery, which only matter on battery power
 STATUS_INTERVAL = 600
-# Seconds between readings of the computer's CPU, memory, temperature and free disk space, which cost nothing
+# Seconds between readings of the computer's CPU, memory, temperature and disk use, which cost nothing
 SYSTEM_INTERVAL = 5
 # Seconds between keep-alive comments on an idle event stream
 KEEPALIVE = 15
@@ -437,8 +438,10 @@ class App:
             self.check_system(cpu, root)
 
     def check_system(self, cpu, root="/"):
+        disk = shutil.disk_usage(self.root)
+        # Used out of what is usable, rounded up, as df shows it, leaving out the space reserved for the system
         self.hub.publish("system", cpu=cpu.percent(), memory=memory_percent(root), temperature=acpi_temperature(root),
-                         disk_free=shutil.disk_usage(self.root).free)
+                         disk=math.ceil(100 * disk.used / (disk.used + disk.free)))
 
     def check_status(self):
         model = battery = None

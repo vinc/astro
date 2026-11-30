@@ -171,9 +171,9 @@
   <div id="status">
     <span><span id="link" class="dot"></span><b id="camera">Connecting…</b></span>
     <span>Battery <b id="battery">–</b></span>
-    <span>Disk <b id="disk">–</b></span>
     <span>CPU <b id="cpu">–</b></span>
     <span>RAM <b id="memory">–</b></span>
+    <span>SSD <b id="disk">–</b></span>
     <span id="temperature-item" hidden>Temp <b id="temperature">–</b></span>
     <span>Running <b id="job">nothing</b></span>
   </div>
@@ -1158,10 +1158,6 @@ function showImage(view, url) {
   next.src = url;
 }
 
-function bytes(value) {
-  return value >= 1e12 ? `${(value / 1e12).toFixed(1)} TB` : `${(value / 1e9).toFixed(1)} GB`;
-}
-
 const handlers = {
   status(event) {
     $("camera").textContent = event.camera || (config && config.camera ? `${config.camera} not found` : "No camera");
@@ -1169,7 +1165,7 @@ const handlers = {
     $("battery").textContent = event.battery || "–";
   },
   system(event) {
-    $("disk").textContent = bytes(event.disk_free);
+    $("disk").textContent = `${event.disk}%`;
     $("cpu").textContent = event.cpu === null ? "–" : `${event.cpu}%`;
     $("memory").textContent = event.memory === null ? "–" : `${event.memory}%`;
     // Not every computer has an ACPI temperature sensor
