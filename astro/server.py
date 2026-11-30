@@ -711,6 +711,9 @@ class App:
             if item is None:
                 return
             if len(item) == 1:
+                # A series that failed or was stopped before its first frame left no directory behind
+                if not item[0].is_dir():
+                    continue
                 self.save_stack(item[0])
                 self.series_master(item[0])
                 # Last, once nothing else writes into the series, so its time in the library is the final one

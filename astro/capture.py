@@ -96,9 +96,14 @@ def capture_series(directory, settings, log=print, stop=None, on_frame=None):
     card, then downloaded and deleted from it. Raise CaptureError, or CalledProcessError when gphoto2 fails.
     """
     directory = Path(directory)
-    if settings.get("target", "card") == "ram":
-        return _capture_to_ram(directory, settings, log, stop, on_frame)
-    paths = _capture_to_card(directory, settings, log)
+    try:
+        if settings.get("target", "card") == "ram":
+            return _capture_to_ram(directory, settings, log, stop, on_frame)
+        paths = _capture_to_card(directory, settings, log)
+    finally:
+        # A series that failed or was stopped before its first frame leaves no empty directory behind
+        if directory.is_dir() and not any(directory.iterdir()):
+            directory.rmdir()
     for path in paths:
         if on_frame is not None:
             on_frame(path)

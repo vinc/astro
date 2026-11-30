@@ -481,13 +481,12 @@ class CaptureServerTests(ServerCase):
                       [event["text"] for event in self.app.hub.logs])
 
     def test_the_frame_worker_outlives_a_series_moved_before_its_master(self):
-        # The end of a dark series whose directory is gone, as when moved away before its frames were processed
+        # The end of a dark series whose directory is gone, as when its capture failed before the first frame
         self.app.processing.put((self.app.root / "20261127-2300-dark",))
         self.wait_for(lambda: self.app.processing.empty())
         time.sleep(0.2)
         self.assertTrue(self.app.processor.is_alive())
-        self.assertTrue(any(event["text"].startswith("Could not combine the master dark of 20261127-2300-dark")
-                            for event in self.app.hub.logs))
+        self.assertFalse(any("20261127-2300-dark" in event["text"] for event in self.app.hub.logs))
 
     def test_a_master_that_cannot_be_combined_is_reported(self):
         # These frames lack the RAW black level that flats need
