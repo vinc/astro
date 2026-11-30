@@ -388,6 +388,7 @@
           <div class="view" id="library-chart"></div>
         </div>
         <h2 class="subhead" id="library-result-heading"></h2>
+        <div class="report" id="library-calibration"></div>
         <div id="library-locate">
           <div class="chart-row">
             <input id="locate-query" class="wide" placeholder="M31, Vega, Jupiter, Vesta" autocapitalize="off">
@@ -912,6 +913,17 @@ function nightOf(name) {
   return time.toLocaleDateString(undefined, {weekday: "short", day: "numeric", month: "short", year: "numeric"});
 }
 
+// What calibrated a stack: the series of its masters, or else how many frames, as its header records it
+function calibrationText(calibration) {
+  const part = (kind) => {
+    const value = calibration[`${kind}s`];
+    if (value === null) return `No ${kind}s`;
+    if (typeof value === "number") return `${value} ${kind} frame${value === 1 ? "" : "s"}`;
+    return `${kind[0].toUpperCase()}${kind.slice(1)}s from ${value}`;
+  };
+  return [part("dark"), part("flat"), calibration.deband ? `Deband ${calibration.deband}` : "No debanding"].join(" · ");
+}
+
 function settingsText(section, kind) {
   const parts = [section.camera, section.scope];
   if (section.focal !== undefined) parts.push(`${section.focal} mm`);
@@ -1030,6 +1042,8 @@ async function showSeries(name) {
   // A light series keeps the place of its stack, where Locate shows what it finds
   $("library-result-heading").hidden = $("library-result").hidden = !result && !light;
   $("library-result-heading").textContent = result ? result[1] : "Stack";
+  $("library-calibration").textContent = !light || !result ? ""
+    : entry.calibration && result[0] === entry.stack ? calibrationText(entry.calibration) : "Not calibrated";
   $("library-chart-section").hidden = $("library-locate").hidden = !light;
   if (light) showChart(name, entry.chart, changed);
   // Once a target is located, its image stays until it is located again or cleared

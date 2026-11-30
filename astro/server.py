@@ -333,6 +333,19 @@ def preview_file(path):
     return output.getvalue()
 
 
+def stack_calibration(header):
+    """Return what calibrated a stack, as its header records it: the series of its master dark and flat, or else
+    how many frames of each, and its debanding."""
+    history = [str(line) for line in header.get("HISTORY", [])]
+    calibration = {"deband": header.get("DEBAND", 0)}
+    for kind, count in (("dark", "NDARKS"), ("flat", "NFLATS")):
+        prefix = f"Master {kind} "
+        master = next((line[len(prefix):] for line in history if line.startswith(prefix)), None)
+        # A master is recorded as <series>/<kind>.fit; frames given to the stack command only by their number
+        calibration[f"{kind}s"] = master.split("/")[0] if master else header.get(count) or None
+    return calibration
+
+
 def source_stamp(path):
     """Name an image as it is now, by its name and modification time, as a chart records what it was drawn from."""
     return f"{path.name} {path.stat().st_mtime_ns}"
@@ -1030,7 +1043,8 @@ class App:
         return {**self.series_summary(name, section), "frame_names": [path.name for path in self.frame_files(name)],
                 "chart": self.chart_state(name),
                 # The stack the tab shows is the one charted and located in
-                "stack": None if stacked is None else stacked.with_suffix(".png").name}
+                "stack": None if stacked is None else stacked.with_suffix(".png").name,
+                "calibration": None if stacked is None else stack_calibration(fits.getheader(stacked))}
 
     def chart_state(self, name):
         """Tell whether a light series' chart is current, missing or older than its image, or None for another kind."""

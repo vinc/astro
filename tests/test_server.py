@@ -1230,6 +1230,23 @@ class LibraryTabTests(ServerCase):
         write_chart(chart_file)
         self.assertEqual(state(), "stale")
 
+    def test_a_stack_tells_what_calibrated_it(self):
+        stacked = self.lights / "20261127-2200-light-stack.fit"
+        header = fits.Header({"NDARKS": 2, "NFLATS": 12, "DEBAND": 1.0})
+        header.add_history("Master dark 20261128-0130-dark/dark.fit")
+        header.add_history("Master flat 20261127-1830-flat/flat.fit")
+        fits.writeto(stacked, np.zeros((4, 4)), header)
+        entry = lambda: self.get_json("/api/library/20261127-2200-light")[1]
+        self.assertEqual(entry()["calibration"],
+                         {"darks": "20261128-0130-dark", "flats": "20261127-1830-flat", "deband": 1.0})
+        # Frames given to the stack command are only recorded by their number
+        header = fits.Header({"NDARKS": 20, "DEBAND": 0.0})
+        header.add_history("Dark dark01.fit")
+        fits.writeto(stacked, np.zeros((4, 4)), header, overwrite=True)
+        self.assertEqual(entry()["calibration"], {"darks": 20, "flats": None, "deband": 0.0})
+        stacked.unlink()
+        self.assertIsNone(entry()["calibration"])
+
     def test_the_latest_stack_is_shown_charted_and_located_in(self):
         gray, color = self.lights / "20261127-2200-light-stack.fit", self.lights / "20261127-2200-light-rgb-stack.fit"
         fits.writeto(gray, np.zeros((4, 4)))
