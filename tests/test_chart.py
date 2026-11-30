@@ -164,6 +164,12 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(sorted(text.get_text() for text in ax.texts if text.get_text() in ("Jupiter", "4 Vesta", "Mars")),
                          ["4 Vesta", "Jupiter"])
 
+    def test_a_chart_keeps_the_text_fields_it_is_given(self):
+        from PIL import Image
+        self.render([chart.footprint(make_header())], metadata={"Astro source": "frame1.fit 123"})
+        with Image.open(self.path / "chart.png") as drawn:
+            self.assertEqual(drawn.text["Astro source"], "frame1.fit 123")
+
     def test_wide_charts_leave_out_constellation_names(self):
         ax = self.render([chart.footprint(make_header())], fov=chart.WIDE + 1)
         self.assertEqual(len(ax.texts), 0)

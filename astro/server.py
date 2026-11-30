@@ -25,6 +25,7 @@ from astropy.time import Time
 from matplotlib import image as mpimage, style
 from matplotlib.figure import Figure
 from matplotlib.patches import Circle
+from PIL import Image
 import numpy as np
 
 from astro import capture as capture_command, center, chart, convert, focus, stack, visible, weather
@@ -61,6 +62,8 @@ SAVE_INTERVAL = 60
 SERIES = re.compile(r"\d{8}-\d{4}-(light|dark|flat)(-\d+)?")
 # The images a series directory may hold, after its name, that the Library tab shows
 SERIES_IMAGES = ("-stack.png", "-rgb-stack.png", "-live-stack.png", "-chart.png")
+# The PNG text field where a chart records the image it was drawn from
+CHART_SOURCE = "Astro source"
 # Rendered previews of frames, masters and stacks kept for the Library tab, most recently shown last
 PREVIEWS = 64
 # Besides a series name, darks and flats may come from the library, which picks the masters that suit the lights
@@ -328,6 +331,11 @@ def preview_file(path):
     output = io.BytesIO()
     mpimage.imsave(output, np.clip(shrink(mpimage.imread(path)), 0, 1), format="png")
     return output.getvalue()
+
+
+def source_stamp(path):
+    """Name an image as it is now, by its name and modification time, as a chart records what it was drawn from."""
+    return f"{path.name} {path.stat().st_mtime_ns}"
 
 
 def locate_png(pixels, x, y):
@@ -1031,8 +1039,11 @@ class App:
         chart_file = self.root / name / f"{name}-chart.png"
         if not chart_file.exists():
             return "missing"
-        # A new stack is a better image to chart than the frame or stack the chart was drawn from
-        return "current" if chart_file.stat().st_mtime >= self.chart_source(name).stat().st_mtime else "stale"
+        # Current only when drawn from the image the series is charted from now, as it is now: a stack made since, or
+        # even while the chart was drawn, is a better image to chart than the frame or stack it was drawn from
+        with Image.open(chart_file) as drawn:
+            recorded = drawn.text.get(CHART_SOURCE)
+        return "current" if recorded == source_stamp(self.chart_source(name)) else "stale"
 
     def frame_files(self, name):
         """Return a series' exposures: its RAW files, and its FITS frames without one."""
@@ -1150,18 +1161,19 @@ class App:
             raise RequestError(f"No frames in {name} yet")
         return frames[len(frames) // 2]
 
-    def solved_image(self, name, temporary):
-        """Plate-solve the image a series is charted from, and return it with its solved copy."""
-        source = self.chart_source(name)
+    def solved_image(self, source, temporary):
+        """Plate-solve the image a series is charted from, and return its solved copy."""
         # The solution is kept beside the image, so it is only solved once
-        return source, solve_image(source, temporary, self.timezone, *self.scale, keep_solution=True, camera=self.camera)
+        return solve_image(source, temporary, self.timezone, *self.scale, keep_solution=True, camera=self.camera)
 
     def chart_series(self, name):
         """Plate-solve a series and draw where it lies in the sky, over the star chart, as <series>-chart.png."""
-        self.hub.log(f"Plate-solving {self.chart_source(name).name} to chart {name}")
+        source = self.chart_source(name)
+        # Taken before solving, so a stack saved meanwhile shows the chart was drawn from another image
+        stamp = source_stamp(source)
+        self.hub.log(f"Plate-solving {source.name} to chart {name}")
         with tempfile.TemporaryDirectory(prefix="astro-chart-") as temporary:
-            _, solved = self.solved_image(name, temporary)
-            header = fits.getheader(solved)
+            header = fits.getheader(self.solved_image(source, temporary))
         time = Time(header["DATE-AVG"], format="isot", scale="utc")
         horizon = moon = bodies = None
         if self.observer is not None:
@@ -1170,7 +1182,7 @@ class App:
         output = self.root / name / f"{name}-chart.png"
         # The image itself shows above the chart, so the chart only outlines where it lies
         chart.draw_chart([chart.footprint(header)], output, horizon=horizon, moon=moon, bodies=bodies,
-                         title=name)
+                         title=name, metadata={CHART_SOURCE: stamp})
         self.hub.log(f"Saved {output.name} in {name}")
         self.hub.publish("chart", series=name, file=output.name)
 
@@ -1185,7 +1197,8 @@ class App:
         if self.library_entry(name)["chart"] != "current":
             raise RequestError(f"{name} is located from its chart, which is not drawn yet")
         with tempfile.TemporaryDirectory(prefix="astro-locate-") as temporary:
-            source, solved = self.solved_image(name, temporary)
+            source = self.chart_source(name)
+            solved = self.solved_image(source, temporary)
             header = fits.getheader(solved)
             pixels, wcs = chart.render_image(source, solved)
         time = Time(header["DATE-AVG"], format="isot", scale="utc")

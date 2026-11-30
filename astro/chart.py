@@ -255,7 +255,7 @@ def solar_system(observer, time, magnitude=BODY_MAGNITUDE):
             for body in bodies if body["kind"] in ("planet", "asteroid") and body["mag"] <= magnitude]
 
 def draw_chart(outlines, output, labels=None, fov=None, magnitude=6.0, track=None, title=None, images=None,
-               horizon=None, moon=None, bodies=None):
+               horizon=None, moon=None, bodies=None, metadata=None):
     center = chart_center(outlines)
     if fov is None:
         fov = default_fov(outlines, center)
@@ -351,7 +351,7 @@ def draw_chart(outlines, output, labels=None, fov=None, magnitude=6.0, track=Non
         title = get_constellation(SkyCoord(*center, unit="deg"))
     ax.set_title(title, color=TEXT)
 
-    fig.savefig(output, dpi=150, bbox_inches="tight", facecolor=SURFACE)
+    fig.savefig(output, dpi=150, bbox_inches="tight", facecolor=SURFACE, metadata=metadata)
     return output
 
 def local_time(time, timezone):

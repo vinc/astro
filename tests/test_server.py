@@ -1030,6 +1030,11 @@ class SkyTests(ServerCase):
         self.assertFalse(json.loads(body)["observer"])
 
 
+def write_chart(path, metadata=None):
+    """Write a chart PNG, with the text fields a chart records, as draw_chart saves them."""
+    mpimage.imsave(path, np.zeros((4, 4, 3)), metadata=metadata or {})
+
+
 class LibraryTabTests(ServerCase):
     def setUp(self):
         super().setUp()
@@ -1166,7 +1171,7 @@ class LibraryTabTests(ServerCase):
             return solved
 
         def draw(outlines, output, **options):
-            Path(output).write_bytes(b"chart")
+            write_chart(output, options["metadata"])
             self.drawn = options
 
         with patch.object(server, "solve_image", side_effect=solve) as solving, \
@@ -1178,6 +1183,8 @@ class LibraryTabTests(ServerCase):
             self.assertEqual(status, 200, result)
             self.app.charting.join(timeout=60)
         self.assertEqual(solving.call_args.args[0], stacked)
+        # The chart records the image it was drawn from, as it was when the chart began
+        self.assertEqual(self.drawn["metadata"], {server.CHART_SOURCE: server.source_stamp(stacked)})
         # The image shows above the chart, which only outlines where it lies
         self.assertNotIn("images", self.drawn)
         # The server knows where the observer stands, so the horizon, the Moon, and the planets are drawn
@@ -1200,20 +1207,25 @@ class LibraryTabTests(ServerCase):
         return (patch.object(server, "solve_image", side_effect=solve),
                 patch.object(server.chart, "render_image", return_value=(pixels, WCS(header).celestial)),
                 patch.object(server.chart, "draw_chart",
-                             side_effect=lambda outlines, output, **options: Path(output).write_bytes(b"chart")),
+                             side_effect=lambda outlines, output, **options: write_chart(output, options["metadata"])),
                 # The planets and asteroids would otherwise be looked up from JPL's orbital elements
                 patch.object(server.chart, "solar_system", return_value=[]))
 
-    def test_a_chart_is_missing_current_or_older_than_its_image(self):
-        self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["chart"], "missing")
+    def test_a_chart_is_current_only_when_drawn_from_the_image_charted_now(self):
+        state = lambda: self.get_json("/api/library/20261127-2200-light")[1]["chart"]
+        self.assertEqual(state(), "missing")
         self.assertIsNone(self.get_json("/api/library/20261128-0130-dark")[1]["chart"])
         chart_file = self.lights / "20261127-2200-light-chart.png"
-        chart_file.write_bytes(b"chart")
-        self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["chart"], "current")
-        # A stack made after the chart is a better image to chart
+        middle = self.lights / "frame1.fit"
+        write_chart(chart_file, {server.CHART_SOURCE: server.source_stamp(middle)})
+        self.assertEqual(state(), "current")
+        # A stack saved while the chart of the middle frame was drawn, so before the chart, is still a better image
         fits.writeto(self.lights / "20261127-2200-light-stack.fit", np.zeros((4, 4)))
-        os.utime(chart_file, (1, 1))
-        self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["chart"], "stale")
+        write_chart(chart_file, {server.CHART_SOURCE: server.source_stamp(middle)})
+        self.assertEqual(state(), "stale")
+        # As is a chart drawn before this record was kept
+        write_chart(chart_file)
+        self.assertEqual(state(), "stale")
 
     def test_the_latest_stack_is_shown_charted_and_located_in(self):
         gray, color = self.lights / "20261127-2200-light-stack.fit", self.lights / "20261127-2200-light-rgb-stack.fit"
@@ -1224,13 +1236,13 @@ class LibraryTabTests(ServerCase):
         self.assertEqual(self.app.chart_source("20261127-2200-light"), color)
         self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["stack"],
                          "20261127-2200-light-rgb-stack.png")
-        # A chart drawn from the gray stack is older than the color one made after it
+        # A chart drawn from the gray stack is not current once a color one is made after it
         chart_file = self.lights / "20261127-2200-light-chart.png"
-        chart_file.write_bytes(b"chart")
-        os.utime(chart_file, (200, 200))
+        write_chart(chart_file, {server.CHART_SOURCE: server.source_stamp(gray)})
         self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["chart"], "stale")
         os.utime(color, (50, 50))
         self.assertEqual(self.app.chart_source("20261127-2200-light"), gray)
+        self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["chart"], "current")
         self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["stack"], "20261127-2200-light-stack.png")
 
     def test_a_target_is_located_in_a_charted_series(self):
