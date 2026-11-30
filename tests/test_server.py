@@ -1103,25 +1103,29 @@ class LibraryTabTests(ServerCase):
                              {"camera": "Canon EOS 600D", "scope": "130PDS", "focal": 650, "aperture": 5})
         for name in ("20261128-0130-dark", "20261126-2200-light"):
             self.assertEqual(sections[name]["scope"], "EF-S18-55mm f/3.5-5.6")
-        # An empty field takes the value out, and the night is only edited when asked
-        status, result = self.post("/api/library/edit", {"series": "20261127-2200-light", "scope": "", "focal": "",
-                                                         "camera": "Canon EOS 600D", "aperture": 5})
-        self.assertEqual(result["series"], ["20261127-2200-light"])
+        # The night is only edited when asked
+        body = {"series": "20261127-2200-light", "camera": "Canon EOS 600D", "scope": "130PDS", "focal": 650,
+                "aperture": 4.5}
+        self.assertEqual(self.post("/api/library/edit", body)[1]["series"], ["20261127-2200-light"])
         sections = library.load(self.root)
-        self.assertNotIn("scope", sections["20261127-2200-light"])
-        self.assertEqual(sections["20261127-2300-flat"]["scope"], "130PDS")
+        self.assertEqual((sections["20261127-2200-light"]["aperture"], sections["20261127-2300-flat"]["aperture"]),
+                         (4.5, 5))
 
     def test_edits_are_validated(self):
         self.get_json("/api/library")
-        for body, message in [({"series": "20261127-2200-light", "focal": -5}, "focal must be a focal length"),
-                              ({"series": "20261127-2200-light", "aperture": "f/5"}, "aperture must be an f-number"),
-                              ({"series": "20261127-2200-light", "scope": 130}, "scope must be text")]:
-            with self.subTest(body=body):
-                status, result = self.post("/api/library/edit", body)
+        full = {"series": "20261127-2200-light", "camera": "Canon EOS 600D", "scope": "130PDS", "focal": 650,
+                "aperture": 5}
+        # Every value is required, so an edit never takes one out of a series, nor of the others of its night
+        for change, message in [({"camera": " "}, "Give the camera"), ({"scope": None}, "Give the scope"),
+                                ({"focal": ""}, "Give the focal length"), ({"focal": -5}, "Give the focal length"),
+                                ({"aperture": "f/5"}, "Give the aperture"), ({"scope": 130}, "Give the scope")]:
+            with self.subTest(change=change):
+                status, result = self.post("/api/library/edit", {**full, **change})
                 self.assertEqual(status, 400)
                 self.assertIn(message, result["error"])
+        self.assertEqual(library.load(self.root)["20261127-2200-light"]["scope"], "EF-S18-55mm f/3.5-5.6")
         self.app.capturing = "20261127-2200-light"
-        self.assertEqual(self.post("/api/library/edit", {"series": "20261127-2200-light"})[0], 409)
+        self.assertEqual(self.post("/api/library/edit", full)[0], 409)
 
     def test_a_series_is_deleted_with_its_section(self):
         self.get_json("/api/library")
@@ -1210,6 +1214,24 @@ class LibraryTabTests(ServerCase):
         fits.writeto(self.lights / "20261127-2200-light-stack.fit", np.zeros((4, 4)))
         os.utime(chart_file, (1, 1))
         self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["chart"], "stale")
+
+    def test_the_latest_stack_is_shown_charted_and_located_in(self):
+        gray, color = self.lights / "20261127-2200-light-stack.fit", self.lights / "20261127-2200-light-rgb-stack.fit"
+        fits.writeto(gray, np.zeros((4, 4)))
+        os.utime(gray, (100, 100))
+        fits.writeto(color, np.zeros((4, 4, 3)))
+        mpimage.imsave(self.lights / "20261127-2200-light-rgb-stack.png", np.zeros((6, 8, 3)))
+        self.assertEqual(self.app.chart_source("20261127-2200-light"), color)
+        self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["stack"],
+                         "20261127-2200-light-rgb-stack.png")
+        # A chart drawn from the gray stack is older than the color one made after it
+        chart_file = self.lights / "20261127-2200-light-chart.png"
+        chart_file.write_bytes(b"chart")
+        os.utime(chart_file, (200, 200))
+        self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["chart"], "stale")
+        os.utime(color, (50, 50))
+        self.assertEqual(self.app.chart_source("20261127-2200-light"), gray)
+        self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["stack"], "20261127-2200-light-stack.png")
 
     def test_a_target_is_located_in_a_charted_series(self):
         from tests.test_chart import make_header

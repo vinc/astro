@@ -1018,8 +1018,11 @@ class App:
             section = self.read_library().get(name, {})
         except ValueError as exc:
             raise RequestError(str(exc), 500) from exc
+        stacked = self.latest_stack(name)
         return {**self.series_summary(name, section), "frame_names": [path.name for path in self.frame_files(name)],
-                "chart": self.chart_state(name)}
+                "chart": self.chart_state(name),
+                # The stack the tab shows is the one charted and located in
+                "stack": None if stacked is None else stacked.with_suffix(".png").name}
 
     def chart_state(self, name):
         """Tell whether a light series' chart is current, missing or older than its image, or None for another kind."""
@@ -1076,19 +1079,17 @@ class App:
         self.library_entry(name)
         if self.capturing == name:
             raise RequestError(f"{name} is being captured", 409)
+        # Every value is required, so an edit never takes one out of a series, nor of the others of its night
         values = {}
         for key in ("camera", "scope"):
             value = body.get(key)
-            if value is not None and not isinstance(value, str):
-                raise RequestError(f"{key} must be text")
-            values[key] = (value or "").strip() or None
-        for key, unit in (("focal", "a focal length in mm"), ("aperture", "an f-number")):
+            if not isinstance(value, str) or not value.strip():
+                raise RequestError(f"Give the {key}")
+            values[key] = value.strip()
+        for key, unit in (("focal", "focal length in mm"), ("aperture", "aperture as an f-number")):
             value = body.get(key)
-            if value in (None, ""):
-                values[key] = None
-                continue
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
-                raise RequestError(f"{key} must be {unit}, greater than 0")
+                raise RequestError(f"Give the {unit}, greater than 0")
             values[key] = library.number(value)
         with self.library_lock:
             entries = library.load(self.root)
@@ -1133,12 +1134,17 @@ class App:
         self.charting.start("chart", lambda stop: self.chart_series(name))
         return {"ok": True}
 
+    def latest_stack(self, name):
+        """Return the most recent calibrated stack of a series, gray or color, as a FITS path, or None."""
+        stacks = [path for path in (self.root / name / f"{name}-stack.fit", self.root / name / f"{name}-rgb-stack.fit")
+                  if path.exists()]
+        return max(stacks, key=lambda path: path.stat().st_mtime, default=None)
+
     def chart_source(self, name):
-        """Return the image to plate-solve for a series' chart: its calibrated stack, or else its middle frame."""
-        directory = self.root / name
-        for prefix in (name, f"{name}-rgb"):
-            if (directory / f"{prefix}-stack.fit").exists():
-                return directory / f"{prefix}-stack.fit"
+        """Return the image to plate-solve for a series' chart: its latest stack, or else its middle frame."""
+        stacked = self.latest_stack(name)
+        if stacked is not None:
+            return stacked
         frames = self.frame_files(name)
         if not frames:
             raise RequestError(f"No frames in {name} yet")

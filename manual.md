@@ -438,10 +438,12 @@ not while it is being captured, or while a stack or chart is being made.
 
 The pencil beside it sets the camera, scope, focal length and aperture of a
 series, which a camera does not record through a telescope or a lens without
-contacts, and the library needs to pick flats. It can set them for the other
-lights and flats of the same night, taken with that camera, at once.
+contacts, and the library needs to pick flats. Each is required, so an edit
+never takes one out. It can set them for the other lights and flats of the
+same night, taken with that camera, at once.
 
-A light series also shows its chart: the outline of its field on a star chart
+A light series also shows its chart, drawn from its latest stack, gray or
+color, which is the one shown: the outline of its field on a star chart
 like `chart`, with the horizon, the Moon, and the planets and asteroids
 brighter than magnitude 10 at the time it was taken, saved as
 `<series>-chart.png`. Asteroids come from the orbital elements `visible`

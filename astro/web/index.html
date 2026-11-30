@@ -409,12 +409,12 @@
 <div class="modal" id="edit-modal" hidden>
   <form id="edit-form">
     <h2 id="edit-title"></h2>
-    <label>Camera <input id="edit-camera" class="wide" autocapitalize="off"></label>
-    <label>Scope <input id="edit-scope" class="wide" list="edit-scopes" placeholder="Lens or telescope" autocapitalize="off"></label>
+    <label>Camera <input id="edit-camera" class="wide" autocapitalize="off" required></label>
+    <label>Scope <input id="edit-scope" class="wide" list="edit-scopes" placeholder="Lens or telescope" autocapitalize="off" required></label>
     <datalist id="edit-scopes"></datalist>
     <div class="numbers">
-      <label>Focal length (mm) <input id="edit-focal" type="number" min="0" step="any"></label>
-      <label>Aperture (f/) <input id="edit-aperture" type="number" min="0" step="any"></label>
+      <label>Focal length (mm) <input id="edit-focal" type="number" min="0.1" step="any" required></label>
+      <label>Aperture (f/) <input id="edit-aperture" type="number" min="0.1" step="any" required></label>
     </div>
     <label class="check" id="edit-night-label"><input type="checkbox" id="edit-night" checked> <span id="edit-night-text"></span></label>
     <div class="buttons">
@@ -865,7 +865,7 @@ async function showStackOf(name) {
     return;
   }
   if (stackShownFor !== name || stackingBusy) return;
-  const file = [`${name}-rgb-stack.png`, `${name}-stack.png`].find((candidate) => entry.images.includes(candidate));
+  const file = entry.stack;
   if (!file) return;
   showCalibrated();
   $("calibrated-title").textContent = `${name}, saved as ${file.replace(/\.png$/, ".fit")}`;
@@ -1021,9 +1021,9 @@ async function showSeries(name) {
   $("library-title").textContent = name;
   $("library-settings").textContent = settingsText(entry.section, entry.kind);
   // The calibrated stack, else the live stack, or a dark or flat series' master
+  // The latest calibrated stack, gray or color, which is also the one charted and located in
   const result = [
-    [`${name}-rgb-stack.png`, "Stack"], [`${name}-stack.png`, "Stack"], [`${name}-live-stack.png`, "Live stack"],
-    [entry.master, `Master ${entry.kind}`],
+    [entry.stack, "Stack"], [`${name}-live-stack.png`, "Live stack"], [entry.master, `Master ${entry.kind}`],
   ].find(([file]) => file && (entry.images.includes(file) || file === entry.master));
   const light = entry.kind === "light";
   stackUrl = result ? libraryImage(name, result[0]) : null;
@@ -1178,13 +1178,12 @@ function closeEdit() {
 async function saveEdit(event) {
   event.preventDefault();
   const name = librarySelected;
-  const number = (id) => ($(id).value === "" ? "" : Number($(id).value));
   const result = await post("/api/library/edit", {
     series: name,
     camera: $("edit-camera").value,
     scope: $("edit-scope").value,
-    focal: number("edit-focal"),
-    aperture: number("edit-aperture"),
+    focal: Number($("edit-focal").value),
+    aperture: Number($("edit-aperture").value),
     night: $("edit-night").checked && !$("edit-night-label").hidden,
   });
   if (!result?.ok) return;
@@ -1222,7 +1221,8 @@ function setupTabs() {
     document.querySelectorAll("main section").forEach((section) => section.classList.toggle("active", section.id === name));
     try { localStorage.setItem("tab", name); } catch (error) { /* ignore */ }
     if (name === "stack") loadDirectories();
-    if (name === "library") loadLibrary();
+    // A stack made meanwhile changes the chosen series too, which then shows it and draws its chart again
+    if (name === "library") loadLibrary(librarySelected);
     // The aperture choices change with the lens, so the camera is read again when the tab opens
     if (name === "capture") post("/api/camera/refresh");
     if (name === "weather" && !loaded.has("weather")) loadWeather();

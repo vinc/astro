@@ -182,14 +182,10 @@ def night(name):
 
 
 def edit(root, names, values):
-    """Set the camera and optics of series, as {key: value}, where None takes the value out."""
+    """Set the camera and optics of series, as {key: value}."""
     entries = load(root)
     for name in names:
-        for key, value in values.items():
-            if value is None:
-                entries[name].pop(key, None)
-            else:
-                entries[name][key] = value
+        entries[name].update(values)
     save(root, entries)
     return entries
 
