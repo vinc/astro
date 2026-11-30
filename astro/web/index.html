@@ -86,7 +86,8 @@
   label.check { flex-direction: row; align-items: center; gap: 6px; font-size: 14px; color: var(--text); padding-bottom: 7px; }
   label.check input { width: auto; }
   .library { display: grid; grid-template-columns: minmax(300px, 1fr) minmax(0, 3fr); gap: 16px; align-items: start; }
-  .library .table-wrap { max-height: 80vh; }
+  /* The page scrolls as a whole here, rather than each table within it */
+  .library .table-wrap { max-height: none; overflow: visible; }
   .library tbody tr.series { cursor: pointer; }
   .library tbody tr.series:hover td { background: #1b2026; }
   .library tbody tr.selected td, .library tbody tr.selected:hover td { background: #1c3a52; }
