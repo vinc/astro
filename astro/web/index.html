@@ -94,12 +94,27 @@
   .library td.detail { color: var(--muted); white-space: normal; }
   .library .controls { margin-bottom: 8px; }
   /* The icon sits over the title's line, so the title keeps its place, level with the rest */
-  .series-head { position: relative; padding-right: 32px; }
+  .series-head { position: relative; padding-right: 60px; }
   button.icon {
     position: absolute; top: 0; right: 0; background: none; border: 0; padding: 3px; color: var(--muted);
     cursor: pointer; border-radius: 4px; line-height: 0;
   }
-  button.icon:hover { color: var(--bad); background: rgba(255, 255, 255, .06); }
+  button.icon:hover { color: var(--text); background: rgba(255, 255, 255, .06); }
+  #library-edit { right: 28px; }
+  #library-delete:hover { color: var(--bad); }
+  /* Below Night mode's red layer, unlike the browser's own dialogs */
+  .modal {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, .6); display: flex; align-items: center;
+    justify-content: center; z-index: 8;
+  }
+  .modal form {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px 20px;
+    display: grid; gap: 12px; min-width: 340px;
+  }
+  .modal h2 { margin: 0; font-size: 16px; font-weight: 500; }
+  .modal input.wide { width: 100%; }
+  .modal .numbers { display: flex; gap: 12px; }
+  .modal .buttons { display: flex; justify-content: end; gap: 8px; }
   .split.frames { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
   .chart-row { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
   .loader {
@@ -354,6 +369,12 @@
       <div id="library-detail" hidden>
         <div class="series-head">
           <div class="title" id="library-title"></div>
+          <button class="icon" id="library-edit" title="Edit the camera and optics" aria-label="Edit">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"
+                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4"/>
+            </svg>
+          </button>
           <button class="icon" id="library-delete" title="Delete" aria-label="Delete">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"
                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -385,6 +406,23 @@
   </section>
   <div id="log" hidden></div>
 </main>
+<div class="modal" id="edit-modal" hidden>
+  <form id="edit-form">
+    <h2 id="edit-title"></h2>
+    <label>Camera <input id="edit-camera" class="wide" autocapitalize="off"></label>
+    <label>Scope <input id="edit-scope" class="wide" list="edit-scopes" placeholder="Lens or telescope" autocapitalize="off"></label>
+    <datalist id="edit-scopes"></datalist>
+    <div class="numbers">
+      <label>Focal length (mm) <input id="edit-focal" type="number" min="0" step="any"></label>
+      <label>Aperture (f/) <input id="edit-aperture" type="number" min="0" step="any"></label>
+    </div>
+    <label class="check" id="edit-night-label"><input type="checkbox" id="edit-night" checked> <span id="edit-night-text"></span></label>
+    <div class="buttons">
+      <button type="button" class="action" id="edit-cancel">Cancel</button>
+      <button type="submit" class="action primary">Save</button>
+    </div>
+  </form>
+</div>
 <div id="toasts" role="alert"></div>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -1107,7 +1145,59 @@ async function deleteSeries() {
   await loadLibrary(next ? next.name : null);
 }
 
+// The lights and flats of a night through the same camera share its optics, so they can be edited at once
+function sameNight(series) {
+  return librarySeries.filter((other) => other.name !== series.name && ["light", "flat"].includes(other.kind)
+    && nightOf(other.name) === nightOf(series.name) && other.section.camera === series.section.camera);
+}
+
+function openEdit() {
+  const series = librarySeries.find((entry) => entry.name === librarySelected);
+  if (!series) return;
+  const section = series.section;
+  $("edit-title").textContent = `Camera and optics of ${series.name}`;
+  $("edit-camera").value = section.camera ?? "";
+  $("edit-scope").value = section.scope ?? "";
+  $("edit-focal").value = section.focal ?? "";
+  $("edit-aperture").value = section.aperture ?? "";
+  const scopes = [...new Set(librarySeries.map((entry) => entry.section.scope).filter(Boolean))].sort();
+  $("edit-scopes").replaceChildren(...scopes.map((scope) => new Option(scope)));
+  const others = sameNight(series);
+  $("edit-night-label").hidden = !others.length;
+  $("edit-night").checked = true;
+  $("edit-night-text").textContent = `Also apply to the ${others.length} other light and flat series of this night`
+    + (section.camera ? ` taken with the ${section.camera}` : "");
+  $("edit-modal").hidden = false;
+  $("edit-scope").focus();
+}
+
+function closeEdit() {
+  $("edit-modal").hidden = true;
+}
+
+async function saveEdit(event) {
+  event.preventDefault();
+  const name = librarySelected;
+  const number = (id) => ($(id).value === "" ? "" : Number($(id).value));
+  const result = await post("/api/library/edit", {
+    series: name,
+    camera: $("edit-camera").value,
+    scope: $("edit-scope").value,
+    focal: number("edit-focal"),
+    aperture: number("edit-aperture"),
+    night: $("edit-night").checked && !$("edit-night-label").hidden,
+  });
+  if (!result?.ok) return;
+  closeEdit();
+  await loadLibrary(name);
+}
+
 function setupLibrary() {
+  $("library-edit").onclick = openEdit;
+  $("edit-cancel").onclick = closeEdit;
+  $("edit-form").onsubmit = saveEdit;
+  $("edit-modal").onclick = (event) => { if (event.target === $("edit-modal")) closeEdit(); };
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape" && !$("edit-modal").hidden) closeEdit(); });
   $("library-delete").onclick = deleteSeries;
   $("library-kind").onchange = () => {
     renderLibrary();

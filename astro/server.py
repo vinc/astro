@@ -1068,6 +1068,44 @@ class App:
                 self.previews.popitem(last=False)
         return image
 
+    def edit_series(self, body):
+        """Set the camera and optics of a series, and of the other lights and flats of its night with that camera."""
+        name = body.get("series")
+        if not isinstance(name, str):
+            raise RequestError("Choose a series to edit")
+        self.library_entry(name)
+        if self.capturing == name:
+            raise RequestError(f"{name} is being captured", 409)
+        values = {}
+        for key in ("camera", "scope"):
+            value = body.get(key)
+            if value is not None and not isinstance(value, str):
+                raise RequestError(f"{key} must be text")
+            values[key] = (value or "").strip() or None
+        for key, unit in (("focal", "a focal length in mm"), ("aperture", "an f-number")):
+            value = body.get(key)
+            if value in (None, ""):
+                values[key] = None
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+                raise RequestError(f"{key} must be {unit}, greater than 0")
+            values[key] = library.number(value)
+        with self.library_lock:
+            entries = library.load(self.root)
+            if name not in entries:
+                raise RequestError(f"{name} has no frames described in {library.NAME} yet", 409)
+            names = [name]
+            if body.get("night"):
+                # The lights and flats of a night through the same camera share its optics, which darks do not use
+                camera = entries[name].get("camera")
+                names += [other for other, section in entries.items()
+                          if other != name and library.kind(other) in ("light", "flat")
+                          and library.night(other) == library.night(name) and section.get("camera") == camera
+                          and (self.root / other).is_dir() and other != self.capturing]
+            library.edit(self.root, names, values)
+        self.hub.log(f"Set the camera and optics of {', '.join(names)}")
+        return {"ok": True, "series": names}
+
     def delete_series(self, body):
         """Delete a series directory, with its frames, stacks, master and chart, and its section in library.toml."""
         name = body.get("series")
@@ -1375,6 +1413,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/library/chart": self.app.chart_start,
             "/api/library/locate": self.app.locate,
             "/api/library/delete": self.app.delete_series,
+            "/api/library/edit": self.app.edit_series,
         }
         route = routes.get(urlsplit(self.path).path)
         try:

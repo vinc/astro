@@ -436,6 +436,11 @@ series its master, and its frames, each shown once clicked. Delete removes the
 series directory, with its frames and everything made from them, after asking;
 not while it is being captured, or while a stack or chart is being made.
 
+The pencil beside it sets the camera, scope, focal length and aperture of a
+series, which a camera does not record through a telescope or a lens without
+contacts, and the library needs to pick flats. It can set them for the other
+lights and flats of the same night, taken with that camera, at once.
+
 A light series also shows its chart: the outline of its field on a star chart
 like `chart`, with the horizon, the Moon, and the planets and asteroids
 brighter than magnitude 10 at the time it was taken, saved as
@@ -467,7 +472,8 @@ The server adds a section when a series ends, and for any series directory
 that lacks one, such as those taken with `capture`. `updated` is when the
 series directory last changed as it was described. A series whose directory
 changes afterwards, as frames are added, removed or converted, is described
-again, replacing its section; a section edited by hand is kept until then. The temperature is the
+again: its temperature is updated, and its frames only fill in the settings its
+section lacks, so a setting written by hand, or with the pencil, stays. The temperature is the
 median sensor temperature of the frames, when the camera records it.
 
 `--host ADDRESS`

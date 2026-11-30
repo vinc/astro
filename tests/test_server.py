@@ -1084,6 +1084,45 @@ class LibraryTabTests(ServerCase):
                 status, _ = self.get_json(path)
                 self.assertEqual(status, 404)
 
+    def test_the_camera_and_optics_of_a_night_are_edited_at_once(self):
+        from tests.test_calibration import series
+        flats, other_night = self.root / "20261127-2300-flat", self.root / "20261126-2200-light"
+        for directory in (flats, other_night):
+            directory.mkdir()
+            series(directory, count=1)
+        self.get_json("/api/library")
+        body = {"series": "20261127-2200-light", "camera": " Canon EOS 600D ", "scope": "130PDS", "focal": 650,
+                "aperture": 5.0, "night": True}
+        status, result = self.post("/api/library/edit", body)
+        self.assertEqual(status, 200, result)
+        # The flats of that night through the same camera, but neither its darks nor another night's lights
+        self.assertEqual(sorted(result["series"]), ["20261127-2200-light", "20261127-2300-flat"])
+        sections = library.load(self.root)
+        for name in result["series"]:
+            self.assertEqual({key: sections[name].get(key) for key in ("camera", "scope", "focal", "aperture")},
+                             {"camera": "Canon EOS 600D", "scope": "130PDS", "focal": 650, "aperture": 5})
+        for name in ("20261128-0130-dark", "20261126-2200-light"):
+            self.assertEqual(sections[name]["scope"], "EF-S18-55mm f/3.5-5.6")
+        # An empty field takes the value out, and the night is only edited when asked
+        status, result = self.post("/api/library/edit", {"series": "20261127-2200-light", "scope": "", "focal": "",
+                                                         "camera": "Canon EOS 600D", "aperture": 5})
+        self.assertEqual(result["series"], ["20261127-2200-light"])
+        sections = library.load(self.root)
+        self.assertNotIn("scope", sections["20261127-2200-light"])
+        self.assertEqual(sections["20261127-2300-flat"]["scope"], "130PDS")
+
+    def test_edits_are_validated(self):
+        self.get_json("/api/library")
+        for body, message in [({"series": "20261127-2200-light", "focal": -5}, "focal must be a focal length"),
+                              ({"series": "20261127-2200-light", "aperture": "f/5"}, "aperture must be an f-number"),
+                              ({"series": "20261127-2200-light", "scope": 130}, "scope must be text")]:
+            with self.subTest(body=body):
+                status, result = self.post("/api/library/edit", body)
+                self.assertEqual(status, 400)
+                self.assertIn(message, result["error"])
+        self.app.capturing = "20261127-2200-light"
+        self.assertEqual(self.post("/api/library/edit", {"series": "20261127-2200-light"})[0], 409)
+
     def test_a_series_is_deleted_with_its_section(self):
         self.get_json("/api/library")
         self.assertIn("20261128-0130-dark", library.load(self.root))
