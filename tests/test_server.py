@@ -683,8 +683,8 @@ class CalibratedStackTests(ServerCase):
         self.assertTrue((self.root / "20261127-2140-flat" / "flat.fit").is_file())
         self.stack()
         event = self.latest("calibrated")
-        self.assertEqual((event["darks"], event["flats"], event["library"], event["unmatched"]),
-                         ("20261127-2130-dark", "20261127-2140-flat", ["dark", "flat"], []))
+        self.assertEqual((event["darks"], event["flats"], event["unmatched"]),
+                         ("20261127-2130-dark", "20261127-2140-flat", []))
         header = fits.getheader(self.root / "20261127-2100-light" / event["file"])
         self.assertTrue(header["DARKCOR"] and header["FLATCOR"])
         self.assertIn("Master dark 20261127-2130-dark/dark.fit", str(header["HISTORY"]))

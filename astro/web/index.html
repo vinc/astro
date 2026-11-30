@@ -1384,9 +1384,8 @@ const handlers = {
   },
   calibrated(event) {
     const parts = [];
-    const library = (kind) => (event.library.includes(kind) ? " from the library" : "");
-    if (event.darks !== "none") parts.push(`darks from ${event.darks}${library("dark")}`);
-    if (event.flats !== "none") parts.push(`flats from ${event.flats}${library("flat")}`);
+    if (event.darks !== "none") parts.push(`darks from ${event.darks}`);
+    if (event.flats !== "none") parts.push(`flats from ${event.flats}`);
     if (event.deband) parts.push(`deband ${event.deband}`);
     let title = `${event.directory}${parts.length ? ` with ${parts.join(" and ")}` : ""}, saved as ${event.file}`;
     if (event.unmatched.length) {

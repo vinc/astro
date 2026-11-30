@@ -1005,7 +1005,6 @@ class App:
         self.hub.log(f"Saved {prefix}-stack.fit and .png in {lights}")
         self.hub.publish("calibrated", directory=lights, file=f"{prefix}-stack.fit", image=image,
                          darks=chosen["dark"], flats=chosen["flat"], rgb=options["rgb"], deband=options["deband"],
-                         library=[kind for kind, name in (("dark", darks), ("flat", flats)) if name == "library"],
                          unmatched=unmatched)
 
     # Library
