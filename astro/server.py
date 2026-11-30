@@ -1126,7 +1126,7 @@ class App:
         output = self.root / name / f"{name}-chart.png"
         # The image itself shows above the chart, so the chart only outlines where it lies
         chart.draw_chart([chart.footprint(header)], output, horizon=horizon, moon=moon, bodies=bodies,
-                         title=f"{name}\n{chart.local_time(time, self.timezone)}")
+                         title=name)
         self.hub.log(f"Saved {output.name} in {name}")
         self.hub.publish("chart", series=name, file=output.name)
 
