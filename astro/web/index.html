@@ -776,6 +776,7 @@ async function loadDirectories() {
   $("stack-start").dataset.ready = found.light.length ? "1" : "";
   $("no-lights").hidden = Boolean(found.light.length);
   updateStackButton();
+  if (!stackingBusy && $("stack-lights").value !== stackShownFor) showStackOf($("stack-lights").value);
 }
 
 let stackingBusy = false;
@@ -802,10 +803,41 @@ function clock(seconds) {
 let lastSeries = null;
 function updateStackButton() {
   $("stack-start").disabled = stackingBusy || !$("stack-start").dataset.ready;
+  // The series and settings of a running stack stay as they are until it ends
+  for (const id of ["stack-lights", "stack-darks", "stack-flats", "stack-deband", "stack-rgb"]) {
+    $(id).disabled = stackingBusy;
+  }
+}
+
+// The light series whose calibrated stack shows, if it has one
+let stackShownFor = null;
+
+async function showStackOf(name) {
+  stackShownFor = name;
+  // Another series' stack would pass for this one's
+  $("calibrated").hidden = true;
+  showLiveStack();
+  if (!name) return;
+  let entry;
+  try {
+    const response = await fetch(`/api/library/${encodeURIComponent(name)}`);
+    if (!response.ok) return;
+    entry = await response.json();
+  } catch (error) {
+    return;
+  }
+  if (stackShownFor !== name || stackingBusy) return;
+  const file = [`${name}-rgb-stack.png`, `${name}-stack.png`].find((candidate) => entry.images.includes(candidate));
+  if (!file) return;
+  showCalibrated();
+  $("calibrated-title").textContent = `${name}, saved as ${file.replace(/\.png$/, ".fit")}`;
+  $("calibrated-view").hidden = false;
+  loadImage($("calibrated-view"), libraryImage(name, file));
 }
 
 function setupStack() {
   $("stack-deband").value = config.stack.deband;
+  $("stack-lights").onchange = () => showStackOf($("stack-lights").value);
   $("stack-start").onclick = () => post("/api/stack/start", {
     lights: $("stack-lights").value,
     darks: $("stack-darks").value,
@@ -1215,6 +1247,8 @@ const handlers = {
       clearFailure("stacking");
       showCalibrated();
       $("calibrated-title").textContent = "Stacking…";
+      // The image of the stack shown before would pass for this one's until it ends
+      $("calibrated-view").hidden = true;
       $("stack-bar").style.width = "0";
       $("stack-progress-text").textContent = "";
       stage = {name: null};
@@ -1229,6 +1263,9 @@ const handlers = {
   stack_progress(event) {
     // A page that connects after a stack replays its last progress, which is old news
     if (!stackingBusy) return;
+    // A stack started from another page shows its series here
+    if ($("stack-lights").value !== event.directory) $("stack-lights").value = event.directory;
+    stackShownFor = event.directory;
     if (event.stage !== stage.name) stage = {name: event.stage, elapsed: event.elapsed, done: event.done};
     const fraction = event.total ? Math.min(event.done / event.total, 1) : 0;
     $("stack-bar").style.width = `${(100 * fraction).toFixed(1)}%`;
@@ -1255,11 +1292,14 @@ const handlers = {
     if (event.unmatched.length) {
       title += `; no ${event.unmatched.map((kind) => `${kind}s`).join(" or ")} in the library suit it`;
     }
+    loadDirectories();
+    // A stack of another series than the one chosen, as one replayed on connecting, is not this one's
+    if (event.directory !== $("stack-lights").value) return;
+    stackShownFor = event.directory;
     showCalibrated();
     $("calibrated-title").textContent = title;
     $("calibrated-view").hidden = false;
     showImage($("calibrated-view"), event.image);
-    loadDirectories();
   },
   stack(event) {
     let title = `${event.frames} frame${event.frames === 1 ? "" : "s"} stacked from ${event.directory}`;

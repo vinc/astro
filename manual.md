@@ -411,7 +411,8 @@ series.
 Below it, Stack makes the full stack of a light series, like `stack`, with
 darks and flats, debanding, and color if chosen. RAW files without a FITS
 frame, as `capture` leaves them, are converted first. It runs while the camera
-keeps working.
+keeps working, and its series and settings cannot be changed until it ends.
+The chosen light series shows its stack, if it has one.
 
 Darks and flats come from the library by default, or from a chosen series, or
 none. A dark or flat series keeps its master, `dark.fit` or `flat.fit`,
