@@ -1062,6 +1062,24 @@ class App:
                 self.previews.popitem(last=False)
         return image
 
+    def delete_series(self, body):
+        """Delete a series directory, with its frames, stacks, master and chart, and its section in library.toml."""
+        name = body.get("series")
+        if not isinstance(name, str):
+            raise RequestError("Choose a series to delete")
+        self.library_entry(name)
+        # A capture writes into its series, and a stack or chart may be reading any of them
+        if self.capturing == name:
+            raise RequestError(f"{name} is being captured", 409)
+        for jobs in (self.stacking, self.charting):
+            if jobs.running():
+                raise RequestError(f"Wait for the {jobs.running()} to end before deleting a series", 409)
+        shutil.rmtree(self.root / name)
+        with self.library_lock:
+            library.remove(self.root, name)
+        self.hub.log(f"Deleted {name}")
+        return {"ok": True}
+
     def chart_start(self, body):
         name = body.get("series")
         if not isinstance(name, str) or library.kind(name) != "light":
@@ -1350,6 +1368,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/camera/refresh": self.app.refresh_camera,
             "/api/library/chart": self.app.chart_start,
             "/api/library/locate": self.app.locate,
+            "/api/library/delete": self.app.delete_series,
         }
         route = routes.get(urlsplit(self.path).path)
         try:

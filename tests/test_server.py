@@ -1085,6 +1085,35 @@ class LibraryTabTests(ServerCase):
                 status, _ = self.get_json(path)
                 self.assertEqual(status, 404)
 
+    def test_a_series_is_deleted_with_its_section(self):
+        self.get_json("/api/library")
+        self.assertIn("20261128-0130-dark", library.load(self.root))
+        self.assertEqual(self.post("/api/library/delete", {"series": "20261128-0130-dark"}), (200, {"ok": True}))
+        self.assertFalse(self.darks.exists())
+        self.assertNotIn("20261128-0130-dark", library.load(self.root))
+        self.assertEqual([entry["name"] for entry in self.get_json("/api/library")[1]], ["20261127-2200-light"])
+        for name in ("notes", "../20261127-2200-light", "20261128-0130-dark"):
+            with self.subTest(name=name):
+                self.assertEqual(self.post("/api/library/delete", {"series": name})[0], 404)
+        self.assertTrue((self.root / "notes").is_dir())
+
+    def test_a_series_in_use_is_not_deleted(self):
+        self.app.capturing = "20261127-2200-light"
+        status, result = self.post("/api/library/delete", {"series": "20261127-2200-light"})
+        self.assertEqual(status, 409)
+        self.assertIn("being captured", result["error"])
+        self.app.capturing = None
+        release = threading.Event()
+        self.app.stacking.start("stacking", lambda stop: release.wait(10))
+        try:
+            status, result = self.post("/api/library/delete", {"series": "20261128-0130-dark"})
+        finally:
+            release.set()
+            self.app.stacking.join(timeout=10)
+        self.assertEqual(status, 409)
+        self.assertIn("Wait for the stacking to end", result["error"])
+        self.assertTrue(self.lights.is_dir() and self.darks.is_dir())
+
     def test_a_chart_plate_solves_the_stack_and_draws_its_field(self):
         stacked = self.lights / "20261127-2200-light-stack.fit"
         fits.writeto(stacked, np.zeros((4, 4)), fits.Header({"NCOMBINE": 3}))

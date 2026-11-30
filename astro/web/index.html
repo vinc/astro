@@ -93,6 +93,8 @@
   .library tr.night th { position: static; color: var(--text); background: var(--bg); padding-top: 10px; }
   .library td.detail { color: var(--muted); white-space: normal; }
   .library .controls { margin-bottom: 8px; }
+  .series-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .series-head .title { margin: 0; }
   .split.frames { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
   .chart-row { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
   .loader {
@@ -345,7 +347,10 @@
         <div class="table-wrap"><table><tbody id="library-rows"></tbody></table></div>
       </div>
       <div id="library-detail" hidden>
-        <div class="title" id="library-title"></div>
+        <div class="series-head">
+          <div class="title" id="library-title"></div>
+          <button class="action danger" id="library-delete">Delete</button>
+        </div>
         <div class="report" id="library-settings"></div>
         <div id="library-chart-section">
           <h2 class="subhead">Chart</h2>
@@ -845,7 +850,7 @@ function seriesContents(series) {
   return contents.join(" · ");
 }
 
-async function loadLibrary() {
+async function loadLibrary(select = null) {
   try {
     const response = await fetch("/api/library");
     const result = await response.json();
@@ -859,8 +864,13 @@ async function loadLibrary() {
     return;
   }
   $("library-empty").hidden = librarySeries.length > 0;
+  if (librarySelected && !librarySeries.some((series) => series.name === librarySelected)) librarySelected = null;
   renderLibrary();
-  if (librarySelected && librarySeries.some((series) => series.name === librarySelected)) return;
+  if (select && librarySeries.some((series) => series.name === select)) {
+    showSeries(select);
+    return;
+  }
+  if (librarySelected) return;
   const first = visibleSeries()[0];
   if (first) showSeries(first.name);
   else $("library-detail").hidden = true;
@@ -1043,7 +1053,22 @@ async function locate() {
   showStack();
 }
 
+async function deleteSeries() {
+  const name = librarySelected;
+  const series = librarySeries.find((entry) => entry.name === name);
+  const frames = `${series.frames} frame${series.frames === 1 ? "" : "s"}`;
+  if (!confirm(`Delete ${name}, with its ${frames} and everything made from them? This cannot be undone.`)) return;
+  const visible = visibleSeries();
+  const position = visible.findIndex((entry) => entry.name === name);
+  const result = await post("/api/library/delete", {series: name});
+  if (!result?.ok) return;
+  // The series that took its place in the list is shown next
+  const next = visible.filter((entry) => entry.name !== name)[Math.min(position, visible.length - 2)];
+  await loadLibrary(next ? next.name : null);
+}
+
 function setupLibrary() {
+  $("library-delete").onclick = deleteSeries;
   $("library-kind").onchange = () => {
     renderLibrary();
     const visible = visibleSeries();

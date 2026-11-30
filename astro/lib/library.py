@@ -171,6 +171,13 @@ def save(root, library):
     temporary.replace(path)
 
 
+def remove(root, name):
+    """Take a series' section out of the library, as when its directory is deleted."""
+    entries = load(root)
+    if entries.pop(name, None) is not None:
+        save(root, entries)
+
+
 def record(root, name, skip=()):
     """Describe one series again from its frames, as when the series ends, and any other that changed."""
     return update(root, skip=skip, force=(name,))

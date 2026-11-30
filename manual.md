@@ -431,7 +431,9 @@ and says so.
 The Library tab lists every series of the library, newest first, by night,
 with its frames and what it holds, and can show only lights, darks or flats.
 A chosen series shows its stack, or its live stack, or for a dark or flat
-series its master, and its frames, each shown once clicked.
+series its master, and its frames, each shown once clicked. Delete removes the
+series directory, with its frames and everything made from them, after asking;
+not while it is being captured, or while a stack or chart is being made.
 
 A light series also shows its chart: the outline of its field on a star chart
 like `chart`, with the horizon, the Moon, and the planets and asteroids
