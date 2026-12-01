@@ -167,12 +167,12 @@ class ConfigCommandTests(unittest.TestCase):
         patcher = patch.dict(os.environ, {"XDG_CONFIG_HOME": directory.name})
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.path = Path(directory.name) / "astrophoto" / "config.toml"
+        self.path = Path(directory.name) / "astro" / "config.toml"
 
     def run_config(self, *arguments):
         out, err = io.StringIO(), io.StringIO()
         status = 0
-        with patch.object(sys, "argv", ["astrophoto config", *arguments]), \
+        with patch.object(sys, "argv", ["astro config", *arguments]), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 config_command.main()
@@ -201,7 +201,7 @@ class ConfigCommandTests(unittest.TestCase):
 
     def test_prints_the_file_without_options(self):
         status, _, err = self.run_config()
-        self.assertEqual(status, f"No config file at {self.path}; see 'astrophoto config --help' to create one")
+        self.assertEqual(status, f"No config file at {self.path}; see 'astro config --help' to create one")
         self.path.parent.mkdir(parents=True)
         self.path.write_text("# Stonehenge\nlatitude = 51.18\n")
         self.assertEqual(self.run_config(), (0, "# Stonehenge\nlatitude = 51.18\n", ""))
@@ -214,7 +214,7 @@ class ConfigCommandTests(unittest.TestCase):
             (["--elevation", "nan"], "must be finite"),
             (["--timezone", "Mars/Olympus"], "unknown timezone Mars/Olympus"),
             (["--frames", "0"], "must be at least 1"),
-            (["--iso", "help"], "astrophoto capture"),
+            (["--iso", "help"], "astro capture"),
             (["--scale-high", "2"], "scale_low < scale_high"),
         ]:
             with self.subTest(arguments=arguments):

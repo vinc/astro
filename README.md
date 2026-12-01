@@ -13,7 +13,8 @@ pip install -e .
 astro download
 ```
 
-Create a config file in `~/.config/astro/config.toml`:
+Create a config file in `~/.config/astro/config.toml`, by hand or with
+`astro config --latitude 51.18 --longitude -1.83 --elevation 100`:
 ```toml
 latitude = 51.18
 longitude = -1.83
