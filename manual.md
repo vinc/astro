@@ -9,6 +9,7 @@ Commands, in the order of a session:
 
 | Command | Purpose |
 |---|---|
+| [`config`](#config) | Create or update the configuration |
 | [`download`](#download) | Download plate-solving indexes and catalog data |
 | [`weather`](#weather) | Hourly weather forecast for the night |
 | [`visible`](#visible) | Solar System bodies above the horizon |
@@ -61,6 +62,29 @@ annotated image as a PNG without a window.
 Images can be Canon RAW (CR2) or FITS files, including stacks, unless noted.
 
 ---
+
+## config
+
+```
+astro config [--latitude DEG] [--longitude DEG] [--elevation M] [--timezone ZONE]
+             [--frames N] [--iso ISO] [--aperture F] [--shutterspeed SPEED]
+             [--scale-low DEG] [--scale-high DEG]
+```
+
+Sets the given keys in the configuration file, creating it if needed, and
+prints the file when no option is given. Other lines, comments and layout are
+kept. Values are checked before writing.
+
+`--latitude`, `--longitude`, `--elevation`, `--timezone`
+: Top-level keys.
+
+`--frames`, `--iso`, `--aperture`, `--shutterspeed`
+: Keys of `[capture]`.
+
+`--scale-low`, `--scale-high`
+: Keys of `[solve]`.
+
+Other keys are set by editing the file.
 
 ## download
 
