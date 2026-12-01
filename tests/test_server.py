@@ -11,10 +11,11 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from matplotlib import image as mpimage
 import numpy as np
 from astropy.io import fits
 
-from astro import center, convert, server, visible, weather
+from astro import center, convert, server, stack, visible, weather
 from astro.lib import camera, gphoto, library
 from astro.locate import PlateSolveError
 from tests.test_cameras import FakeCamera
@@ -270,7 +271,7 @@ class ServerTests(ServerCase):
         self.app.check_system(cpu, root)
         event = self.latest("system")
         self.assertEqual((event["cpu"], event["memory"], event["temperature"]), (50, 40, 36))
-        self.assertGreater(event["disk_free"], 0)
+        self.assertTrue(0 <= event["disk"] <= 100)
 
     def test_live_view_requests_are_refused_without_live_view(self):
         self.start(camera.CAMERAS["Canon EOS 20D"])
@@ -463,9 +464,10 @@ class CaptureServerTests(ServerCase):
 
     def test_a_series_is_described_in_the_library_once_it_ends(self):
         exif = {"Image Model": "Canon EOS 600D", "EXIF ExposureTime": "5", "EXIF ISOSpeedRatings": "1600"}
+        # The frame worker describes the series after the capture, so the EXIF stays in place until it has
         with patch.object(library, "read_tags", return_value=exif):
             directory = self.run_series(frames=2)
-        section = self.wait_for(lambda: library.load(self.app.root).get(directory.name))
+            section = self.wait_for(lambda: library.load(self.app.root).get(directory.name))
         # Described once its frames are converted and its live stack saved, so its time is the final one
         self.assertEqual(section.pop("updated"), library.changed_at(directory))
         self.assertEqual(section,
@@ -479,13 +481,12 @@ class CaptureServerTests(ServerCase):
                       [event["text"] for event in self.app.hub.logs])
 
     def test_the_frame_worker_outlives_a_series_moved_before_its_master(self):
-        # The end of a dark series whose directory is gone, as when moved away before its frames were processed
+        # The end of a dark series whose directory is gone, as when its capture failed before the first frame
         self.app.processing.put((self.app.root / "20261127-2300-dark",))
         self.wait_for(lambda: self.app.processing.empty())
         time.sleep(0.2)
         self.assertTrue(self.app.processor.is_alive())
-        self.assertTrue(any(event["text"].startswith("Could not combine the master dark of 20261127-2300-dark")
-                            for event in self.app.hub.logs))
+        self.assertFalse(any("20261127-2300-dark" in event["text"] for event in self.app.hub.logs))
 
     def test_a_master_that_cannot_be_combined_is_reported(self):
         # These frames lack the RAW black level that flats need
@@ -682,8 +683,8 @@ class CalibratedStackTests(ServerCase):
         self.assertTrue((self.root / "20261127-2140-flat" / "flat.fit").is_file())
         self.stack()
         event = self.latest("calibrated")
-        self.assertEqual((event["darks"], event["flats"], event["library"], event["unmatched"]),
-                         ("20261127-2130-dark", "20261127-2140-flat", ["dark", "flat"], []))
+        self.assertEqual((event["darks"], event["flats"], event["unmatched"]),
+                         ("20261127-2130-dark", "20261127-2140-flat", []))
         header = fits.getheader(self.root / "20261127-2100-light" / event["file"])
         self.assertTrue(header["DARKCOR"] and header["FLATCOR"])
         self.assertIn("Master dark 20261127-2130-dark/dark.fit", str(header["HISTORY"]))
@@ -1027,6 +1028,287 @@ class SkyTests(ServerCase):
                 self.assertIn("Set latitude, longitude and elevation", result["error"])
         _, _, body = self.get("/api/config")
         self.assertFalse(json.loads(body)["observer"])
+
+
+def write_chart(path, metadata=None):
+    """Write a chart PNG, with the text fields a chart records, as draw_chart saves them."""
+    mpimage.imsave(path, np.zeros((4, 4, 3)), metadata=metadata or {})
+
+
+class LibraryTabTests(ServerCase):
+    def setUp(self):
+        super().setUp()
+        from tests.test_calibration import raw_frame, series
+        self.root = Path(tempfile.mkdtemp(prefix="astro-library-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.app.root = self.root
+        self.lights = self.root / "20261127-2200-light"
+        self.darks = self.root / "20261128-0130-dark"
+        for directory in (self.lights, self.darks, self.root / "notes"):
+            directory.mkdir()
+        series(self.lights, count=3)
+        frames = [raw_frame(self.darks, f"dark{index}.fit", seed=index, dark=True) for index in range(2)]
+        data, metadata = stack.master_dark(frames)
+        stack.write_master(self.darks / "dark.fit", data, metadata, frames)
+        mpimage.imsave(self.lights / "20261127-2200-light-stack.png", np.random.default_rng(0).random((60, 80)))
+
+    def get_json(self, path):
+        try:
+            with urlopen(self.base + path, timeout=30) as response:
+                return response.status, json.loads(response.read())
+        except HTTPError as error:
+            return error.code, json.loads(error.read())
+
+    def test_series_are_listed_newest_first_with_what_they_hold(self):
+        status, series = self.get_json("/api/library")
+        self.assertEqual(status, 200)
+        self.assertEqual([entry["name"] for entry in series], ["20261128-0130-dark", "20261127-2200-light"])
+        dark, light = series
+        self.assertEqual((dark["kind"], dark["frames"], dark["master"], dark["images"]), ("dark", 2, "dark.fit", []))
+        self.assertEqual(dark["section"]["camera"], "Canon EOS 600D")
+        self.assertIn("updated", dark["section"])
+        self.assertEqual((light["frames"], light["master"], light["images"]),
+                         (3, None, ["20261127-2200-light-stack.png"]))
+
+    def test_a_series_lists_its_frames_and_serves_its_images(self):
+        status, entry = self.get_json("/api/library/20261127-2200-light")
+        self.assertEqual(status, 200)
+        self.assertEqual(entry["frame_names"], ["frame0.fit", "frame1.fit", "frame2.fit"])
+        for path in ("/api/library/20261127-2200-light/20261127-2200-light-stack.png",
+                     "/api/library/20261127-2200-light/frame1.fit", "/api/library/20261128-0130-dark/dark.fit"):
+            with self.subTest(path=path):
+                status, kind, image = self.get(path)
+                self.assertEqual((status, kind), (200, "image/png"))
+                self.assertTrue(image.startswith(b"\x89PNG"))
+
+    def test_only_series_and_their_images_are_served(self):
+        for path in ("/api/library/notes", "/api/library/..%2Fetc", "/api/library/20261127-2300-light",
+                     "/api/library/20261127-2200-light/alignment.json", "/api/library/20261127-2200-light/..%2Fnotes",
+                     "/api/library/20261128-0130-dark/dark0.fit/more"):
+            with self.subTest(path=path):
+                status, _ = self.get_json(path)
+                self.assertEqual(status, 404)
+
+    def test_the_camera_and_optics_of_a_night_are_edited_at_once(self):
+        from tests.test_calibration import series
+        flats, other_night = self.root / "20261127-2300-flat", self.root / "20261126-2200-light"
+        for directory in (flats, other_night):
+            directory.mkdir()
+            series(directory, count=1)
+        self.get_json("/api/library")
+        body = {"series": "20261127-2200-light", "camera": " Canon EOS 600D ", "scope": "130PDS", "focal": 650,
+                "aperture": 5.0, "night": True}
+        status, result = self.post("/api/library/edit", body)
+        self.assertEqual(status, 200, result)
+        # The flats of that night through the same camera, but neither its darks nor another night's lights
+        self.assertEqual(sorted(result["series"]), ["20261127-2200-light", "20261127-2300-flat"])
+        sections = library.load(self.root)
+        for name in result["series"]:
+            self.assertEqual({key: sections[name].get(key) for key in ("camera", "scope", "focal", "aperture")},
+                             {"camera": "Canon EOS 600D", "scope": "130PDS", "focal": 650, "aperture": 5})
+        for name in ("20261128-0130-dark", "20261126-2200-light"):
+            self.assertEqual(sections[name]["scope"], "EF-S18-55mm f/3.5-5.6")
+        # The night is only edited when asked
+        body = {"series": "20261127-2200-light", "camera": "Canon EOS 600D", "scope": "130PDS", "focal": 650,
+                "aperture": 4.5}
+        self.assertEqual(self.post("/api/library/edit", body)[1]["series"], ["20261127-2200-light"])
+        sections = library.load(self.root)
+        self.assertEqual((sections["20261127-2200-light"]["aperture"], sections["20261127-2300-flat"]["aperture"]),
+                         (4.5, 5))
+
+    def test_edits_are_validated(self):
+        self.get_json("/api/library")
+        full = {"series": "20261127-2200-light", "camera": "Canon EOS 600D", "scope": "130PDS", "focal": 650,
+                "aperture": 5}
+        # Every value is required, so an edit never takes one out of a series, nor of the others of its night
+        for change, message in [({"camera": " "}, "Give the camera"), ({"scope": None}, "Give the scope"),
+                                ({"focal": ""}, "Give the focal length"), ({"focal": -5}, "Give the focal length"),
+                                ({"aperture": "f/5"}, "Give the aperture"), ({"scope": 130}, "Give the scope")]:
+            with self.subTest(change=change):
+                status, result = self.post("/api/library/edit", {**full, **change})
+                self.assertEqual(status, 400)
+                self.assertIn(message, result["error"])
+        self.assertEqual(library.load(self.root)["20261127-2200-light"]["scope"], "EF-S18-55mm f/3.5-5.6")
+        self.app.capturing = "20261127-2200-light"
+        self.assertEqual(self.post("/api/library/edit", full)[0], 409)
+
+    def test_a_series_is_deleted_with_its_section(self):
+        self.get_json("/api/library")
+        self.assertIn("20261128-0130-dark", library.load(self.root))
+        self.assertEqual(self.post("/api/library/delete", {"series": "20261128-0130-dark"}), (200, {"ok": True}))
+        self.assertFalse(self.darks.exists())
+        self.assertNotIn("20261128-0130-dark", library.load(self.root))
+        self.assertEqual([entry["name"] for entry in self.get_json("/api/library")[1]], ["20261127-2200-light"])
+        for name in ("notes", "../20261127-2200-light", "20261128-0130-dark"):
+            with self.subTest(name=name):
+                self.assertEqual(self.post("/api/library/delete", {"series": name})[0], 404)
+        self.assertTrue((self.root / "notes").is_dir())
+
+    def test_a_series_in_use_is_not_deleted(self):
+        self.app.capturing = "20261127-2200-light"
+        status, result = self.post("/api/library/delete", {"series": "20261127-2200-light"})
+        self.assertEqual(status, 409)
+        self.assertIn("being captured", result["error"])
+        self.app.capturing = None
+        release = threading.Event()
+        self.app.stacking.start("stacking", lambda stop: release.wait(10))
+        try:
+            status, result = self.post("/api/library/delete", {"series": "20261128-0130-dark"})
+        finally:
+            release.set()
+            self.app.stacking.join(timeout=10)
+        self.assertEqual(status, 409)
+        self.assertIn("Wait for the stacking to end", result["error"])
+        self.assertTrue(self.lights.is_dir() and self.darks.is_dir())
+
+    def test_a_chart_plate_solves_the_stack_and_draws_its_field(self):
+        stacked = self.lights / "20261127-2200-light-stack.fit"
+        fits.writeto(stacked, np.zeros((4, 4)), fits.Header({"NCOMBINE": 3}))
+
+        def solve(path, directory, timezone, scale_low, scale_high, keep_solution, camera):
+            solved = Path(directory) / "solved.new"
+            fits.writeto(solved, np.zeros((4, 4)), fits.Header({"DATE-AVG": "2026-11-27T21:00:00.000"}))
+            return solved
+
+        def draw(outlines, output, **options):
+            write_chart(output, options["metadata"])
+            self.drawn, self.drawn_to = options, Path(output)
+
+        with patch.object(server, "solve_image", side_effect=solve) as solving, \
+                patch.object(server.chart, "render_image", return_value="pixels"), \
+                patch.object(server.chart, "footprint", return_value="outline"), \
+                patch.object(server.chart, "draw_chart", side_effect=draw), \
+                patch.object(server.chart, "solar_system", return_value=[("Jupiter", "planet", 10.0, 41.0)]):
+            status, result = self.post("/api/library/chart", {"series": "20261127-2200-light"})
+            self.assertEqual(status, 200, result)
+            self.app.charting.join(timeout=60)
+        self.assertEqual(solving.call_args.args[0], stacked)
+        # Drawn under another name, then put in place whole
+        self.assertEqual(self.drawn_to.name, ".20261127-2200-light-chart.tmp.png")
+        self.assertFalse(self.drawn_to.exists())
+        # The chart records the image it was drawn from, as it was when the chart began
+        self.assertEqual(self.drawn["metadata"], {server.CHART_SOURCE: server.source_stamp(stacked)})
+        # The image shows above the chart, which only outlines where it lies
+        self.assertNotIn("images", self.drawn)
+        # The server knows where the observer stands, so the horizon, the Moon, and the planets are drawn
+        self.assertIsNotNone(self.drawn["horizon"])
+        self.assertEqual(self.drawn["bodies"], [("Jupiter", "planet", 10.0, 41.0)])
+        self.assertEqual(self.latest("chart"), {**self.latest("chart"), "series": "20261127-2200-light",
+                                                "file": "20261127-2200-light-chart.png"})
+        self.assertIn("20261127-2200-light-chart.png", self.get_json("/api/library/20261127-2200-light")[1]["images"])
+
+    def chart_with(self, header):
+        """Draw a chart from a stub plate solution with this header, as the chart of the lights' middle frame."""
+        def solve(path, directory, timezone, scale_low, scale_high, keep_solution, camera):
+            solved = Path(directory) / "solved.new"
+            fits.writeto(solved, np.zeros((header["NAXIS2"], header["NAXIS1"]), dtype=np.float32), header,
+                         overwrite=True)
+            return solved
+
+        from astropy.wcs import WCS
+        pixels = np.zeros((header["NAXIS2"], header["NAXIS1"], 4), dtype=np.float32)
+        return (patch.object(server, "solve_image", side_effect=solve),
+                patch.object(server.chart, "render_image", return_value=(pixels, WCS(header).celestial)),
+                patch.object(server.chart, "draw_chart",
+                             side_effect=lambda outlines, output, **options: write_chart(output, options["metadata"])),
+                # The planets and asteroids would otherwise be looked up from JPL's orbital elements
+                patch.object(server.chart, "solar_system", return_value=[]))
+
+    def test_a_chart_is_current_only_when_drawn_from_the_image_charted_now(self):
+        state = lambda: self.get_json("/api/library/20261127-2200-light")[1]["chart"]
+        self.assertEqual(state(), "missing")
+        self.assertIsNone(self.get_json("/api/library/20261128-0130-dark")[1]["chart"])
+        chart_file = self.lights / "20261127-2200-light-chart.png"
+        middle = self.lights / "frame1.fit"
+        write_chart(chart_file, {server.CHART_SOURCE: server.source_stamp(middle)})
+        self.assertEqual(state(), "current")
+        # A stack saved while the chart of the middle frame was drawn, so before the chart, is still a better image
+        fits.writeto(self.lights / "20261127-2200-light-stack.fit", np.zeros((4, 4)))
+        write_chart(chart_file, {server.CHART_SOURCE: server.source_stamp(middle)})
+        self.assertEqual(state(), "stale")
+        # As is a chart drawn before this record was kept
+        write_chart(chart_file)
+        self.assertEqual(state(), "stale")
+
+    def test_a_stack_tells_what_calibrated_it(self):
+        stacked = self.lights / "20261127-2200-light-stack.fit"
+        header = fits.Header({"NDARKS": 2, "NFLATS": 12, "DEBAND": 1.0})
+        header.add_history("Master dark 20261128-0130-dark/dark.fit")
+        header.add_history("Master flat 20261127-1830-flat/flat.fit")
+        fits.writeto(stacked, np.zeros((4, 4)), header)
+        entry = lambda: self.get_json("/api/library/20261127-2200-light")[1]
+        self.assertEqual(entry()["calibration"],
+                         {"darks": "20261128-0130-dark", "flats": "20261127-1830-flat", "deband": 1.0})
+        # Frames given to the stack command are only recorded by their number
+        header = fits.Header({"NDARKS": 20, "DEBAND": 0.0})
+        header.add_history("Dark dark01.fit")
+        fits.writeto(stacked, np.zeros((4, 4)), header, overwrite=True)
+        self.assertEqual(entry()["calibration"], {"darks": 20, "flats": None, "deband": 0.0})
+        stacked.unlink()
+        self.assertIsNone(entry()["calibration"])
+
+    def test_the_latest_stack_is_shown_charted_and_located_in(self):
+        gray, color = self.lights / "20261127-2200-light-stack.fit", self.lights / "20261127-2200-light-rgb-stack.fit"
+        fits.writeto(gray, np.zeros((4, 4)))
+        os.utime(gray, (100, 100))
+        fits.writeto(color, np.zeros((4, 4, 3)))
+        mpimage.imsave(self.lights / "20261127-2200-light-rgb-stack.png", np.zeros((6, 8, 3)))
+        self.assertEqual(self.app.chart_source("20261127-2200-light"), color)
+        self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["stack"],
+                         "20261127-2200-light-rgb-stack.png")
+        # A chart drawn from the gray stack is not current once a color one is made after it
+        chart_file = self.lights / "20261127-2200-light-chart.png"
+        write_chart(chart_file, {server.CHART_SOURCE: server.source_stamp(gray)})
+        self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["chart"], "stale")
+        os.utime(color, (50, 50))
+        self.assertEqual(self.app.chart_source("20261127-2200-light"), gray)
+        self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["chart"], "current")
+        self.assertEqual(self.get_json("/api/library/20261127-2200-light")[1]["stack"], "20261127-2200-light-stack.png")
+
+    def test_a_target_is_located_in_a_charted_series(self):
+        from tests.test_chart import make_header
+        header = make_header(ra=10.7, dec=41.3, size=(400, 300))
+        header["DATE-AVG"] = "2026-11-27T21:00:00.000"
+        solve, render, draw, bodies = self.chart_with(header)
+        status, result = self.post("/api/library/locate", {"series": "20261127-2200-light", "query": "M31"})
+        self.assertEqual(status, 400)
+        self.assertIn("not drawn yet", result["error"])
+        with solve, render, draw, bodies:
+            self.post("/api/library/chart", {"series": "20261127-2200-light"})
+            self.app.charting.join(timeout=60)
+            target = type("Target", (), {"label": "M31 (Andromeda Galaxy)", "ra": 10.7, "dec": 41.3})
+            with patch.object(server, "resolve", return_value=target):
+                status, result = self.post("/api/library/locate", {"series": "20261127-2200-light", "query": "M31"})
+            self.assertEqual(status, 200, result)
+            self.assertEqual((result["inside"], result["name"]), (True, "M31 (Andromeda Galaxy)"))
+            # At the middle of the 400 by 300 image, counting pixels from 0
+            self.assertAlmostEqual(result["x"], 199.5, delta=1)
+            self.assertAlmostEqual(result["y"], 149.5, delta=1)
+            _, kind, image = self.get(result["image"])
+            self.assertTrue(image.startswith(b"\x89PNG"))
+            # A Solar System body is found from Horizons, for the time of the series
+            ephemerides = {"targetname": ["Jupiter (599)"], "RA": [120.0], "DEC": [20.0]}
+            with patch.object(server, "resolve", return_value=None), \
+                    patch.object(server, "get_ephemerides", return_value=ephemerides) as horizons:
+                status, result = self.post("/api/library/locate", {"series": "20261127-2200-light", "query": "jupiter"})
+            self.assertEqual(status, 200, result)
+            self.assertEqual((result["inside"], result["name"]), (False, "Jupiter (599)"))
+            self.assertGreater(result["away"], 50)
+            self.assertAlmostEqual(horizons.call_args.args[2][0], 2461372.375)
+
+    def test_without_a_stack_the_middle_frame_is_charted_and_failures_are_kept(self):
+        with patch.object(server, "solve_image", side_effect=PlateSolveError("No solution")) as solving:
+            self.post("/api/library/chart", {"series": "20261127-2200-light"})
+            self.app.charting.join(timeout=60)
+        self.assertEqual(solving.call_args.args[0], self.lights / "frame1.fit")
+        charting = self.latest("charting")
+        self.assertEqual((charting["failed"], charting["error"]), ("chart", "No solution"))
+        for body, message in [({"series": "20261128-0130-dark"}, "Choose a light series"),
+                              ({"series": "20261127-2300-light"}, "No series named")]:
+            with self.subTest(body=body):
+                status, result = self.post("/api/library/chart", body)
+                self.assertIn(status, (400, 404))
+                self.assertIn(message, result["error"])
 
 
 class AddressTests(unittest.TestCase):

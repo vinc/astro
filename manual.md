@@ -364,7 +364,7 @@ astro server [--host ADDRESS] [--port PORT] [--debug] [--latitude DEG --longitud
 Serves a web app for running the camera from a phone or laptop on the same
 network, and prints the address to open. The app runs one camera task at a
 time and shows what is running, the camera model, its battery level, the
-free disk space, and the computer's CPU and memory use and ACPI temperature. The Night button turns the page red to keep your eyes dark
+computer's CPU, memory and disk use in percent, and its ACPI temperature. The Night button turns the page red to keep your eyes dark
 adapted.
 
 The Weather tab shows the hourly forecast for the night like `weather`, with
@@ -411,7 +411,8 @@ series.
 Below it, Stack makes the full stack of a light series, like `stack`, with
 darks and flats, debanding, and color if chosen. RAW files without a FITS
 frame, as `capture` leaves them, are converted first. It runs while the camera
-keeps working.
+keeps working, and its series and settings cannot be changed until it ends.
+The chosen light series shows its stack, if it has one.
 
 Darks and flats come from the library by default, or from a chosen series, or
 none. A dark or flat series keeps its master, `dark.fit` or `flat.fit`,
@@ -427,6 +428,34 @@ Each of those must be recorded in both: a manual lens records no model, focal
 length or aperture, so the library picks no flats for it; choose its flat
 series instead. When none suits the lights, the stack is made without them,
 and says so.
+
+The Library tab lists every series of the library, newest first, by night,
+with its frames and what it holds, and can show only lights, darks or flats.
+A chosen series shows its stack, or its live stack, or for a dark or flat
+series its master, and its frames, each shown once clicked. Under the stack,
+a line tells what calibrated it: the series its darks and flats came from, or
+how many frames when they were given to `stack`, and its debanding. Delete removes the
+series directory, with its frames and everything made from them, after asking;
+not while it is being captured, or while a stack or chart is being made.
+
+The pencil beside it sets the camera, scope, focal length and aperture of a
+series, which a camera does not record through a telescope or a lens without
+contacts, and the library needs to pick flats. Each is required, so an edit
+never takes one out. It can set them for the other lights and flats of the
+same night, taken with that camera, at once.
+
+A light series also shows its chart, drawn from its latest stack, gray or
+color, which is the one shown: the outline of its field on a star chart
+like `chart`, with the horizon, the Moon, and the planets and asteroids
+brighter than magnitude 10 at the time it was taken, saved as
+`<series>-chart.png`. Asteroids come from the orbital elements `visible`
+downloads from JPL. The chart is drawn when the series is first
+shown, and again once a newer stack is made, by plate-solving the stack or else
+the middle frame. The solution is kept beside the image, as `.new`, so it is
+only solved once. Locate then tells whether a star, deep-sky object or Solar
+System body is in the image, at the time of the series, and shows the image
+with it circled in place of the stack, or how far it is from the image. An
+empty search shows the stack again.
 
 The library is `library.toml` in the directory the server runs in, with a
 section per series directory describing its frames from their EXIF data:
@@ -447,7 +476,8 @@ The server adds a section when a series ends, and for any series directory
 that lacks one, such as those taken with `capture`. `updated` is when the
 series directory last changed as it was described. A series whose directory
 changes afterwards, as frames are added, removed or converted, is described
-again, replacing its section; a section edited by hand is kept until then. The temperature is the
+again: its temperature is updated, and its frames only fill in the settings its
+section lacks, so a setting written by hand, or with the pencil, stays. The temperature is the
 median sensor temperature of the frames, when the camera records it.
 
 `--host ADDRESS`
@@ -473,4 +503,5 @@ Configuration: `[server]`, `[focus]`, `[center]`, `[capture]`, `[stack]`,
 | `<image>.new` | Saved plate solution of an image, reused by later commands |
 | `library.toml` | Library of the series in the server's directory |
 | `<directory>/dark.fit`, `<directory>/flat.fit` | Master dark or flat of a series, used by the server's Stack tab |
+| `<directory>/<directory>-chart.png` | Field of a light series on a star chart, from the server's Library tab |
 | `<directory>/alignment.json` | Frame alignment saved by the server's live stack, reused by `stack` |

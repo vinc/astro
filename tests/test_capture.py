@@ -148,7 +148,8 @@ class CaptureTests(CaptureCase):
                 result, commands, folders = self.run_capture(Path(temporary), fail_stage=stage)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(len(commands), expected_calls)
-                self.assertEqual(len(folders), 1)
+                # Nothing was downloaded, so no empty series directory is left behind
+                self.assertEqual(folders, [])
                 self.assertTrue(all("--delete-file" not in command for command in commands))
 
     def test_failed_deletion_reports_failure(self):
@@ -321,6 +322,13 @@ class RamCaptureTests(CaptureCase):
             self.assertEqual(len(commands), 3)
             self.assertEqual(len(list(folders[0].iterdir())), 2)
             self.assertIn("Stopped after 2 of 20 pictures", result.stdout)
+
+    def test_a_series_failing_at_its_first_frame_leaves_no_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result, commands, folders = self.run_capture(Path(temporary), "--target", "ram", ram_fail_at="001")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(len(commands), 1)
+            self.assertEqual(folders, [])
 
     def test_an_empty_frame_stops_the_series(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -85,6 +85,46 @@
   input.wide { width: 13em; }
   label.check { flex-direction: row; align-items: center; gap: 6px; font-size: 14px; color: var(--text); padding-bottom: 7px; }
   label.check input { width: auto; }
+  .library { display: grid; grid-template-columns: minmax(300px, 1fr) minmax(0, 3fr); gap: 16px; align-items: start; }
+  /* The page scrolls as a whole here, rather than each table within it */
+  .library .table-wrap { max-height: none; overflow: visible; }
+  .library tbody tr.series { cursor: pointer; }
+  .library tbody tr.series:hover td { background: #1b2026; }
+  .library tbody tr.selected td, .library tbody tr.selected:hover td { background: #1c3a52; }
+  .library tr.night th { position: static; color: var(--text); background: var(--bg); padding-top: 10px; }
+  .library td.detail { color: var(--muted); white-space: normal; }
+  .library .controls { margin-bottom: 8px; }
+  /* The icon sits over the title's line, so the title keeps its place, level with the rest */
+  .series-head { position: relative; padding-right: 60px; }
+  button.icon {
+    position: absolute; top: 0; right: 0; background: none; border: 0; padding: 3px; color: var(--muted);
+    cursor: pointer; border-radius: 4px; line-height: 0;
+  }
+  button.icon:hover { color: var(--text); background: rgba(255, 255, 255, .06); }
+  #library-edit { right: 28px; }
+  #library-delete:hover { color: var(--bad); }
+  /* Below Night mode's red layer, unlike the browser's own dialogs */
+  .modal {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, .6); display: flex; align-items: center;
+    justify-content: center; z-index: 8;
+  }
+  .modal form {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px 20px;
+    display: grid; gap: 12px; min-width: 340px;
+  }
+  .modal h2 { margin: 0; font-size: 16px; font-weight: 500; }
+  .modal input.wide { width: 100%; }
+  .modal .numbers { display: flex; gap: 12px; }
+  .modal .buttons { display: flex; justify-content: end; gap: 8px; }
+  .split.frames { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+  .chart-row { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+  .loader {
+    width: 32px; height: 32px; margin: 40px auto; border-radius: 50%;
+    border: 3px solid var(--line); border-top-color: var(--accent); animation: spin 0.8s linear infinite;
+  }
+  .view .waiting { display: flex; flex-direction: column; align-items: center; color: var(--muted); padding-bottom: 32px; }
+  .view .waiting .loader { margin-bottom: 12px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
   .split { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; align-items: start; }
   @media (max-width: 800px) { .split { grid-template-columns: minmax(0, 1fr); } }
   /* Before any frame, the latest frame's view takes the whole width */
@@ -147,9 +187,9 @@
   <div id="status">
     <span><span id="link" class="dot"></span><b id="camera">Connecting…</b></span>
     <span>Battery <b id="battery">–</b></span>
-    <span>Disk <b id="disk">–</b></span>
     <span>CPU <b id="cpu">–</b></span>
     <span>RAM <b id="memory">–</b></span>
+    <span>SSD <b id="disk">–</b></span>
     <span id="temperature-item" hidden>Temp <b id="temperature">–</b></span>
     <span>Running <b id="job">nothing</b></span>
   </div>
@@ -162,6 +202,7 @@
   <button data-tab="center">Center</button>
   <button data-tab="capture">Capture</button>
   <button data-tab="stack">Stack</button>
+  <button data-tab="library">Library</button>
 </nav>
 <main>
   <section id="weather" class="active">
@@ -307,8 +348,83 @@
       <div class="view" id="stack-view"><div class="empty">Capture light frames to see them stacked as they arrive.</div></div>
     </div>
   </section>
+  <section id="library">
+    <p class="note" id="library-empty" hidden>No series yet. Series appear here once captured, in this directory.</p>
+    <div class="library">
+      <div>
+        <div class="controls">
+          <fieldset>
+            <legend>Series</legend>
+            <label>Kind
+              <select id="library-kind">
+                <option value="">All</option>
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+                <option value="flat">Flat</option>
+              </select>
+            </label>
+          </fieldset>
+        </div>
+        <div class="table-wrap"><table><tbody id="library-rows"></tbody></table></div>
+      </div>
+      <div id="library-detail" hidden>
+        <div class="series-head">
+          <div class="title" id="library-title"></div>
+          <button class="icon" id="library-edit" title="Edit the camera and optics" aria-label="Edit">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"
+                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4"/>
+            </svg>
+          </button>
+          <button class="icon" id="library-delete" title="Delete" aria-label="Delete">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"
+                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/>
+            </svg>
+          </button>
+        </div>
+        <div class="report" id="library-settings"></div>
+        <div id="library-chart-section">
+          <h2 class="subhead">Chart</h2>
+          <div class="view" id="library-chart"></div>
+        </div>
+        <h2 class="subhead" id="library-result-heading"></h2>
+        <div class="report" id="library-calibration"></div>
+        <div id="library-locate">
+          <div class="chart-row">
+            <input id="locate-query" class="wide" placeholder="M31, Vega, Jupiter, Vesta" autocapitalize="off">
+            <button class="action primary" id="locate-start">Locate</button>
+          </div>
+          <div class="report" id="locate-result"></div>
+        </div>
+        <div class="view" id="library-result"></div>
+        <h2 class="subhead">Frames</h2>
+        <div class="split frames">
+          <div class="table-wrap"><table><tbody id="library-frames"></tbody></table></div>
+          <div class="view" id="frame-preview"><div class="empty">Choose a frame to see it.</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
   <div id="log" hidden></div>
 </main>
+<div class="modal" id="edit-modal" hidden>
+  <form id="edit-form">
+    <h2 id="edit-title"></h2>
+    <label>Camera <input id="edit-camera" class="wide" autocapitalize="off" required></label>
+    <label>Scope <input id="edit-scope" class="wide" list="edit-scopes" placeholder="Lens or telescope" autocapitalize="off" required></label>
+    <datalist id="edit-scopes"></datalist>
+    <div class="numbers">
+      <label>Focal length (mm) <input id="edit-focal" type="number" min="0.1" step="any" required></label>
+      <label>Aperture (f/) <input id="edit-aperture" type="number" min="0.1" step="any" required></label>
+    </div>
+    <label class="check" id="edit-night-label"><input type="checkbox" id="edit-night" checked> <span id="edit-night-text"></span></label>
+    <div class="buttons">
+      <button type="button" class="action" id="edit-cancel">Cancel</button>
+      <button type="submit" class="action primary">Save</button>
+    </div>
+  </form>
+</div>
 <div id="toasts" role="alert"></div>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -700,6 +816,7 @@ async function loadDirectories() {
   $("stack-start").dataset.ready = found.light.length ? "1" : "";
   $("no-lights").hidden = Boolean(found.light.length);
   updateStackButton();
+  if (!stackingBusy && $("stack-lights").value !== stackShownFor) showStackOf($("stack-lights").value);
 }
 
 let stackingBusy = false;
@@ -726,10 +843,41 @@ function clock(seconds) {
 let lastSeries = null;
 function updateStackButton() {
   $("stack-start").disabled = stackingBusy || !$("stack-start").dataset.ready;
+  // The series and settings of a running stack stay as they are until it ends
+  for (const id of ["stack-lights", "stack-darks", "stack-flats", "stack-deband", "stack-rgb"]) {
+    $(id).disabled = stackingBusy;
+  }
+}
+
+// The light series whose calibrated stack shows, if it has one
+let stackShownFor = null;
+
+async function showStackOf(name) {
+  stackShownFor = name;
+  // Another series' stack would pass for this one's
+  $("calibrated").hidden = true;
+  showLiveStack();
+  if (!name) return;
+  let entry;
+  try {
+    const response = await fetch(`/api/library/${encodeURIComponent(name)}`);
+    if (!response.ok) return;
+    entry = await response.json();
+  } catch (error) {
+    return;
+  }
+  if (stackShownFor !== name || stackingBusy) return;
+  const file = entry.stack;
+  if (!file) return;
+  showCalibrated();
+  $("calibrated-title").textContent = `${name}, saved as ${file.replace(/\.png$/, ".fit")}`;
+  $("calibrated-view").hidden = false;
+  loadImage($("calibrated-view"), libraryImage(name, file));
 }
 
 function setupStack() {
   $("stack-deband").value = config.stack.deband;
+  $("stack-lights").onchange = () => showStackOf($("stack-lights").value);
   $("stack-start").onclick = () => post("/api/stack/start", {
     lights: $("stack-lights").value,
     darks: $("stack-darks").value,
@@ -738,6 +886,340 @@ function setupStack() {
     deband: Number($("stack-deband").value || 0),
   });
   loadDirectories();
+}
+
+// The Library tab: every series of library.toml, by night, and the one chosen with its result, chart and frames
+let librarySeries = [];
+let librarySelected = null;
+// The frame shown of the chosen series, kept when the series is shown again, as after a chart
+let frameShown = null;
+let chartBusy = false;
+// The series whose chart this page asked for, and the charts that failed, which are not tried again until reloading
+let chartFor = null;
+const chartFailed = new Map();
+let chartCurrent = false;
+// The stack image of the chosen series, and whether a located target shows in its place
+let stackUrl = null;
+let located = false;
+
+function seriesTime(name) {
+  const [, year, month, day, hour, minute] = name.match(/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})/);
+  return new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute));
+}
+
+function nightOf(name) {
+  // A series taken after midnight belongs to the night that began the evening before
+  const time = seriesTime(name);
+  if (time.getHours() < 12) time.setDate(time.getDate() - 1);
+  return time.toLocaleDateString(undefined, {weekday: "short", day: "numeric", month: "short", year: "numeric"});
+}
+
+// What calibrated a stack: the series of its masters, or else how many frames, as its header records it
+function calibrationText(calibration) {
+  const part = (kind) => {
+    const value = calibration[`${kind}s`];
+    if (value === null) return `No ${kind}s`;
+    if (typeof value === "number") return `${value} ${kind} frame${value === 1 ? "" : "s"}`;
+    return `${kind[0].toUpperCase()}${kind.slice(1)}s from ${value}`;
+  };
+  return [part("dark"), part("flat"), calibration.deband ? `Deband ${calibration.deband}` : "No debanding"].join(" · ");
+}
+
+function settingsText(section, kind) {
+  const parts = [section.camera, section.scope];
+  if (section.focal !== undefined) parts.push(`${section.focal} mm`);
+  if (section.shutter !== undefined) parts.push(`${section.shutter} s`);
+  if (section.aperture !== undefined) parts.push(`f/${section.aperture}`);
+  if (section.iso !== undefined) parts.push(`ISO ${section.iso}`);
+  if (kind === "dark" && section.temperature !== undefined) parts.push(`${section.temperature} °C`);
+  return parts.filter(Boolean).join(" · ");
+}
+
+function seriesContents(series) {
+  const contents = [`${series.frames} frame${series.frames === 1 ? "" : "s"}`];
+  if (series.images.some((file) => file.endsWith("-stack.png") && !file.endsWith("-live-stack.png"))) contents.push("stack");
+  else if (series.images.some((file) => file.endsWith("-live-stack.png"))) contents.push("live stack");
+  if (series.master) contents.push(series.master);
+  return contents.join(" · ");
+}
+
+async function loadLibrary(select = null) {
+  try {
+    const response = await fetch("/api/library");
+    const result = await response.json();
+    if (!response.ok) {
+      toast(result.error || response.statusText);
+      return;
+    }
+    librarySeries = result;
+  } catch (error) {
+    toast(`Cannot reach the server: ${error.message}`);
+    return;
+  }
+  $("library-empty").hidden = librarySeries.length > 0;
+  if (librarySelected && !librarySeries.some((series) => series.name === librarySelected)) librarySelected = null;
+  renderLibrary();
+  if (select && librarySeries.some((series) => series.name === select)) {
+    showSeries(select);
+    return;
+  }
+  if (librarySelected) return;
+  const first = visibleSeries()[0];
+  if (first) showSeries(first.name);
+  else $("library-detail").hidden = true;
+}
+
+function visibleSeries() {
+  const kind = $("library-kind").value;
+  return librarySeries.filter((series) => !kind || series.kind === kind);
+}
+
+function renderLibrary() {
+  const rows = [];
+  let night = null;
+  for (const series of visibleSeries()) {
+    if (nightOf(series.name) !== night) {
+      night = nightOf(series.name);
+      const tr = document.createElement("tr");
+      tr.className = "night";
+      const th = document.createElement("th");
+      th.colSpan = 3;
+      th.textContent = `Night of ${night}`;
+      tr.append(th);
+      rows.push(tr);
+    }
+    const tr = document.createElement("tr");
+    tr.className = series.name === librarySelected ? "series selected" : "series";
+    tr.dataset.name = series.name;
+    const time = seriesTime(series.name).toLocaleTimeString(undefined, {hour: "2-digit", minute: "2-digit"});
+    const detail = cell(seriesContents(series), "detail");
+    detail.title = settingsText(series.section, series.kind);
+    tr.append(cell(time), cell(series.kind), detail);
+    tr.onclick = () => showSeries(series.name);
+    rows.push(tr);
+  }
+  $("library-rows").replaceChildren(...rows);
+}
+
+function libraryImage(name, file) {
+  // The same file is drawn again after a new stack or chart, so each showing asks for it afresh
+  return `/api/library/${encodeURIComponent(name)}/${encodeURIComponent(file)}?t=${Date.now()}`;
+}
+
+async function showSeries(name) {
+  const changed = name !== librarySelected;
+  if (changed) {
+    frameShown = null;
+    // Images of the series shown before would pass for this one's until its own arrive
+    for (const id of ["library-result", "library-chart", "frame-preview"]) waiting($(id));
+    $("library-title").textContent = name;
+    $("library-settings").textContent = "";
+  }
+  librarySelected = name;
+  renderLibrary();
+  let entry;
+  try {
+    const response = await fetch(`/api/library/${encodeURIComponent(name)}`);
+    entry = await response.json();
+    if (!response.ok) {
+      toast(entry.error || response.statusText);
+      return;
+    }
+  } catch (error) {
+    toast(`Cannot reach the server: ${error.message}`);
+    return;
+  }
+  if (librarySelected !== name) return;
+  $("library-detail").hidden = false;
+  $("library-title").textContent = name;
+  $("library-settings").textContent = settingsText(entry.section, entry.kind);
+  // The calibrated stack, else the live stack, or a dark or flat series' master
+  // The latest calibrated stack, gray or color, which is also the one charted and located in
+  const result = [
+    [entry.stack, "Stack"], [`${name}-live-stack.png`, "Live stack"], [entry.master, `Master ${entry.kind}`],
+  ].find(([file]) => file && (entry.images.includes(file) || file === entry.master));
+  const light = entry.kind === "light";
+  stackUrl = result ? libraryImage(name, result[0]) : null;
+  // A light series keeps the place of its stack, where Locate shows what it finds
+  $("library-result-heading").hidden = $("library-result").hidden = !result && !light;
+  $("library-result-heading").textContent = result ? result[1] : "Stack";
+  $("library-calibration").textContent = !light || !result ? ""
+    : entry.calibration && result[0] === entry.stack ? calibrationText(entry.calibration) : "Not calibrated";
+  $("library-chart-section").hidden = $("library-locate").hidden = !light;
+  if (light) showChart(name, entry.chart, changed);
+  // Once a target is located, its image stays until it is located again or cleared
+  if (changed || !located) showStack();
+  const rows = entry.frame_names.map((frame, index) => {
+    const tr = document.createElement("tr");
+    tr.className = frame === frameShown ? "series selected" : "series";
+    tr.append(cell(index + 1, "number"), cell(frame));
+    tr.onclick = () => {
+      frameShown = frame;
+      $("library-frames").querySelectorAll("tr").forEach((row) => row.classList.toggle("selected", row === tr));
+      loadImage($("frame-preview"), libraryImage(name, frame));
+    };
+    return tr;
+  });
+  $("library-frames").replaceChildren(...rows);
+  if (!entry.frame_names.includes(frameShown)) {
+    frameShown = null;
+    $("frame-preview").replaceChildren(Object.assign(document.createElement("div"),
+      {className: "empty", textContent: rows.length ? "Choose a frame to see it." : "No frames."}));
+  }
+}
+
+function waiting(view, text = "") {
+  delete view.dataset.loading;
+  const box = document.createElement("div");
+  box.className = "waiting";
+  const spinner = document.createElement("div");
+  spinner.className = "loader";
+  box.append(spinner);
+  if (text) box.append(text);
+  view.replaceChildren(box);
+}
+
+function message(view, text) {
+  delete view.dataset.loading;
+  view.replaceChildren(Object.assign(document.createElement("div"), {className: "empty", textContent: text}));
+}
+
+// Show an image once loaded, with a spinner meanwhile, unlike showImage, which keeps the previous one for live views
+function loadImage(view, url) {
+  waiting(view);
+  const image = new Image();
+  image.alt = "";
+  image.onclick = () => window.open(image.src, "_blank");
+  // Only the last image asked for shows, so one from a series shown before cannot arrive late in its place
+  view.dataset.loading = url;
+  image.onload = () => { if (view.dataset.loading === url) view.replaceChildren(image); };
+  image.onerror = () => { if (view.dataset.loading === url) message(view, "Could not load the image."); };
+  image.src = url;
+}
+
+// A light series' chart is drawn when it has none, or one older than its image, while a spinner shows
+function showStack() {
+  located = false;
+  if (stackUrl) loadImage($("library-result"), stackUrl);
+  else message($("library-result"), "No stack yet.");
+}
+
+function showChart(name, state, changed) {
+  chartCurrent = state === "current";
+  if (changed) $("locate-result").textContent = "";
+  if (state === null) message($("library-chart"), "No frames to chart yet.");
+  else if (chartCurrent) loadImage($("library-chart"), libraryImage(name, `${name}-chart.png`));
+  else if (chartFailed.has(name)) message($("library-chart"), `Could not chart ${name}: ${chartFailed.get(name)}`);
+  else if (chartBusy) waiting($("library-chart"), chartFor === name ? "Plate-solving and drawing the chart…" : "Waiting for another chart…");
+  else {
+    chartFor = name;
+    waiting($("library-chart"), "Plate-solving and drawing the chart…");
+    post("/api/library/chart", {series: name});
+  }
+}
+
+// Locate shows the image with the target circled in place of the stack, which an empty search brings back
+async function locate() {
+  const query = $("locate-query").value.trim();
+  const name = librarySelected;
+  if (!query) {
+    $("locate-result").textContent = "";
+    showStack();
+    return;
+  }
+  if (!chartCurrent) {
+    $("locate-result").textContent = "Locate uses the chart's plate solution, so it works once the chart is drawn.";
+    return;
+  }
+  $("locate-start").disabled = true;
+  $("locate-result").textContent = `Looking for ${query}…`;
+  waiting($("library-result"));
+  const result = await post("/api/library/locate", {series: name, query});
+  $("locate-start").disabled = false;
+  if (librarySelected !== name) return;
+  if (result?.inside) {
+    located = true;
+    $("locate-result").textContent = `${result.name} is in the image, at pixel ${result.x}, ${result.y}.`;
+    loadImage($("library-result"), result.image);
+    return;
+  }
+  $("locate-result").textContent = !result || result.error ? ""
+    : `${result.name} is outside the image, ${result.away}° from its middle.`;
+  showStack();
+}
+
+async function deleteSeries() {
+  const name = librarySelected;
+  if (!confirm(`You are about to delete ${name}.`)) return;
+  const visible = visibleSeries();
+  const position = visible.findIndex((entry) => entry.name === name);
+  const result = await post("/api/library/delete", {series: name});
+  if (!result?.ok) return;
+  // The series that took its place in the list is shown next
+  const next = visible.filter((entry) => entry.name !== name)[Math.min(position, visible.length - 2)];
+  await loadLibrary(next ? next.name : null);
+}
+
+// The lights and flats of a night through the same camera share its optics, so they can be edited at once
+function sameNight(series) {
+  return librarySeries.filter((other) => other.name !== series.name && ["light", "flat"].includes(other.kind)
+    && nightOf(other.name) === nightOf(series.name) && other.section.camera === series.section.camera);
+}
+
+function openEdit() {
+  const series = librarySeries.find((entry) => entry.name === librarySelected);
+  if (!series) return;
+  const section = series.section;
+  $("edit-title").textContent = `Camera and optics of ${series.name}`;
+  $("edit-camera").value = section.camera ?? "";
+  $("edit-scope").value = section.scope ?? "";
+  $("edit-focal").value = section.focal ?? "";
+  $("edit-aperture").value = section.aperture ?? "";
+  const scopes = [...new Set(librarySeries.map((entry) => entry.section.scope).filter(Boolean))].sort();
+  $("edit-scopes").replaceChildren(...scopes.map((scope) => new Option(scope)));
+  const others = sameNight(series);
+  $("edit-night-label").hidden = !others.length;
+  $("edit-night").checked = true;
+  $("edit-night-text").textContent = `Also apply to the ${others.length} other light and flat series of this night`
+    + (section.camera ? ` taken with the ${section.camera}` : "");
+  $("edit-modal").hidden = false;
+  $("edit-scope").focus();
+}
+
+function closeEdit() {
+  $("edit-modal").hidden = true;
+}
+
+async function saveEdit(event) {
+  event.preventDefault();
+  const name = librarySelected;
+  const result = await post("/api/library/edit", {
+    series: name,
+    camera: $("edit-camera").value,
+    scope: $("edit-scope").value,
+    focal: Number($("edit-focal").value),
+    aperture: Number($("edit-aperture").value),
+    night: $("edit-night").checked && !$("edit-night-label").hidden,
+  });
+  if (!result?.ok) return;
+  closeEdit();
+  await loadLibrary(name);
+}
+
+function setupLibrary() {
+  $("library-edit").onclick = openEdit;
+  $("edit-cancel").onclick = closeEdit;
+  $("edit-form").onsubmit = saveEdit;
+  $("edit-modal").onclick = (event) => { if (event.target === $("edit-modal")) closeEdit(); };
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape" && !$("edit-modal").hidden) closeEdit(); });
+  $("library-delete").onclick = deleteSeries;
+  $("library-kind").onchange = () => {
+    renderLibrary();
+    const visible = visibleSeries();
+    if (visible.length && !visible.some((series) => series.name === librarySelected)) showSeries(visible[0].name);
+  };
+  $("locate-start").onclick = locate;
+  $("locate-query").onkeydown = (event) => { if (event.key === "Enter") locate(); };
 }
 
 function cell(text, className = "") {
@@ -754,6 +1236,8 @@ function setupTabs() {
     document.querySelectorAll("main section").forEach((section) => section.classList.toggle("active", section.id === name));
     try { localStorage.setItem("tab", name); } catch (error) { /* ignore */ }
     if (name === "stack") loadDirectories();
+    // A stack made meanwhile changes the chosen series too, which then shows it and draws its chart again
+    if (name === "library") loadLibrary(librarySelected);
     // The aperture choices change with the lens, so the camera is read again when the tab opens
     if (name === "capture") post("/api/camera/refresh");
     if (name === "weather" && !loaded.has("weather")) loadWeather();
@@ -779,10 +1263,6 @@ function showImage(view, url) {
   next.src = url;
 }
 
-function bytes(value) {
-  return value >= 1e12 ? `${(value / 1e12).toFixed(1)} TB` : `${(value / 1e9).toFixed(1)} GB`;
-}
-
 const handlers = {
   status(event) {
     $("camera").textContent = event.camera || (config && config.camera ? `${config.camera} not found` : "No camera");
@@ -790,7 +1270,7 @@ const handlers = {
     $("battery").textContent = event.battery || "–";
   },
   system(event) {
-    $("disk").textContent = bytes(event.disk_free);
+    $("disk").textContent = `${event.disk}%`;
     $("cpu").textContent = event.cpu === null ? "–" : `${event.cpu}%`;
     $("memory").textContent = event.memory === null ? "–" : `${event.memory}%`;
     // Not every computer has an ACPI temperature sensor
@@ -868,6 +1348,8 @@ const handlers = {
       clearFailure("stacking");
       showCalibrated();
       $("calibrated-title").textContent = "Stacking…";
+      // The image of the stack shown before would pass for this one's until it ends
+      $("calibrated-view").hidden = true;
       $("stack-bar").style.width = "0";
       $("stack-progress-text").textContent = "";
       stage = {name: null};
@@ -882,6 +1364,9 @@ const handlers = {
   stack_progress(event) {
     // A page that connects after a stack replays its last progress, which is old news
     if (!stackingBusy) return;
+    // A stack started from another page shows its series here
+    if ($("stack-lights").value !== event.directory) $("stack-lights").value = event.directory;
+    stackShownFor = event.directory;
     if (event.stage !== stage.name) stage = {name: event.stage, elapsed: event.elapsed, done: event.done};
     const fraction = event.total ? Math.min(event.done / event.total, 1) : 0;
     $("stack-bar").style.width = `${(100 * fraction).toFixed(1)}%`;
@@ -900,19 +1385,21 @@ const handlers = {
   },
   calibrated(event) {
     const parts = [];
-    const library = (kind) => (event.library.includes(kind) ? " from the library" : "");
-    if (event.darks !== "none") parts.push(`darks of ${event.darks}${library("dark")}`);
-    if (event.flats !== "none") parts.push(`flats of ${event.flats}${library("flat")}`);
+    if (event.darks !== "none") parts.push(`darks from ${event.darks}`);
+    if (event.flats !== "none") parts.push(`flats from ${event.flats}`);
     if (event.deband) parts.push(`deband ${event.deband}`);
     let title = `${event.directory}${parts.length ? ` with ${parts.join(" and ")}` : ""}, saved as ${event.file}`;
     if (event.unmatched.length) {
       title += `; no ${event.unmatched.map((kind) => `${kind}s`).join(" or ")} in the library suit it`;
     }
+    loadDirectories();
+    // A stack of another series than the one chosen, as one replayed on connecting, is not this one's
+    if (event.directory !== $("stack-lights").value) return;
+    stackShownFor = event.directory;
     showCalibrated();
     $("calibrated-title").textContent = title;
     $("calibrated-view").hidden = false;
     showImage($("calibrated-view"), event.image);
-    loadDirectories();
   },
   stack(event) {
     let title = `${event.frames} frame${event.frames === 1 ? "" : "s"} stacked from ${event.directory}`;
@@ -932,6 +1419,20 @@ const handlers = {
     $("report").textContent = event.report.filter((line) => line.trim() !== event.title).map((line) => line.trim()).join("\n");
     if (event.image) showImage($("center-view"), event.image);
   },
+  charting(event) {
+    chartBusy = Boolean(event.name);
+    if (chartBusy) {
+      clearFailure("charting");
+      return;
+    }
+    if (event.error && chartFor) chartFailed.set(chartFor, event.error);
+    if (event.error) showFailure(event);
+    chartFor = null;
+    // The chart is drawn or failed, or another one ended so this series' turn has come
+    const selected = librarySeries.find((series) => series.name === librarySelected);
+    if (selected?.kind === "light" && $("library").classList.contains("active")) showSeries(librarySelected);
+  },
+  chart() { loadLibrary(); },
   autofocus(event) {
     toast(`Focused at step ${event.step > 0 ? "+" : ""}${event.step}, HFR ${event.hfr.toFixed(2)} px`, {notice: true});
   },
@@ -978,6 +1479,7 @@ fetch("/api/config").then((response) => response.json()).then((value) => {
   setupCenter();
   setupCapture();
   setupStack();
+  setupLibrary();
   setupTabs();
   document.querySelectorAll(".stops").forEach((button) => { button.onclick = () => post("/api/stop"); });
   handlers.job({name: null});

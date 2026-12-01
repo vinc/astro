@@ -1,9 +1,10 @@
 import argparse
-from collections import deque
+from collections import OrderedDict, deque
 import contextlib
 from datetime import datetime, timezone
 import io
 import json
+import math
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
@@ -16,24 +17,27 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 import warnings
 
 from astropy.io import fits
+from astropy.time import Time
 from matplotlib import image as mpimage, style
 from matplotlib.figure import Figure
+from matplotlib.patches import Circle
+from PIL import Image
 import numpy as np
 
-from astro import capture as capture_command, center, convert, focus, stack, visible, weather
+from astro import capture as capture_command, center, chart, convert, focus, stack, visible, weather
 from astro.capture import (
     CAMERA_SETTINGS, DEFAULTS as CAPTURE_DEFAULTS, KINDS, TARGETS, capture_series, series_directory,
 )
-from astro.lib.camera import capture, display_limits, live_preview, move_focus, stack_display_limits
-from astro.lib.catalog import AmbiguousObject
+from astro.lib.camera import capture, display_limits, live_preview, move_focus, read_image, stack_display_limits
+from astro.lib.catalog import AmbiguousObject, resolve
 from astro.lib.config import (
     SOLVE, add_observer_arguments, camera_profile, camera_timezone, command_settings, observer_location, solve_scale,
 )
-from astro.locate import PlateSolveError
+from astro.locate import PlateSolveError, get_ephemerides, solve_image
 from astro.lib.gphoto import ENGLISH, FOCUS_STEPS, camera_lock, choice_label, parse_config
 from astro.lib import library
 from astro.lib.livestack import LiveStack
@@ -44,7 +48,7 @@ DEFAULTS = {"host": "0.0.0.0", "port": "8000"}
 ZOOMS = (1, 5, 10)
 # Seconds between checks of the camera model and battery, which only matter on battery power
 STATUS_INTERVAL = 600
-# Seconds between readings of the computer's CPU, memory, temperature and free disk space, which cost nothing
+# Seconds between readings of the computer's CPU, memory, temperature and disk use, which cost nothing
 SYSTEM_INTERVAL = 5
 # Seconds between keep-alive comments on an idle event stream
 KEEPALIVE = 15
@@ -56,6 +60,12 @@ PREVIEW_WIDTH = 1600
 SAVE_INTERVAL = 60
 # Series directories as capture names them, with a number added for a second series in the same minute
 SERIES = re.compile(r"\d{8}-\d{4}-(light|dark|flat)(-\d+)?")
+# The images a series directory may hold, after its name, that the Library tab shows
+SERIES_IMAGES = ("-stack.png", "-rgb-stack.png", "-live-stack.png", "-chart.png")
+# The PNG text field where a chart records the image it was drawn from
+CHART_SOURCE = "Astro source"
+# Rendered previews of frames, masters and stacks kept for the Library tab, most recently shown last
+PREVIEWS = 64
 # Besides a series name, darks and flats may come from the library, which picks the masters that suit the lights
 CALIBRATION_CHOICES = ("library", "none")
 # What the Visible tab lists unless asked otherwise, as the visible command does
@@ -323,6 +333,41 @@ def preview_file(path):
     return output.getvalue()
 
 
+def stack_calibration(header):
+    """Return what calibrated a stack, as its header records it: the series of its master dark and flat, or else
+    how many frames of each, and its debanding."""
+    history = [str(line) for line in header.get("HISTORY", [])]
+    calibration = {"deband": header.get("DEBAND", 0)}
+    for kind, count in (("dark", "NDARKS"), ("flat", "NFLATS")):
+        prefix = f"Master {kind} "
+        master = next((line[len(prefix):] for line in history if line.startswith(prefix)), None)
+        # A master is recorded as <series>/<kind>.fit; frames given to the stack command only by their number
+        calibration[f"{kind}s"] = master.split("/")[0] if master else header.get(count) or None
+    return calibration
+
+
+def source_stamp(path):
+    """Name an image as it is now, by its name and modification time, as a chart records what it was drawn from."""
+    return f"{path.name} {path.stat().st_mtime_ns}"
+
+
+def locate_png(pixels, x, y):
+    """Return a whole image with a target circled, as a PNG small enough for a browser."""
+    height, width = pixels.shape[:2]
+    scale = min(1, PREVIEW_WIDTH / width)
+    figure = Figure(figsize=(width * scale / 100, height * scale / 100), dpi=100, facecolor="black")
+    axes = figure.add_axes((0, 0, 1, 1))
+    # The first row at the top, as the stack and frame PNGs are saved, so it matches the image shown above it
+    axes.imshow(pixels, origin="upper")
+    axes.add_patch(Circle((x, y), radius=max(width, height) / 40, fill=False, edgecolor="#e06c6c", linewidth=2))
+    axes.set_xlim(-0.5, width - 0.5)
+    axes.set_ylim(height - 0.5, -0.5)
+    axes.set_axis_off()
+    output = io.BytesIO()
+    figure.savefig(output, format="png", dpi=100, facecolor="black")
+    return output.getvalue()
+
+
 class App:
     def __init__(self, focus_settings, camera=None, radius=None, status_interval=STATUS_INTERVAL,
                  center_settings=None, observer=None, timezone=None, scale=None, capture_settings=None, root=None,
@@ -355,6 +400,10 @@ class App:
         self.convert_lock = threading.Lock()
         # Stacking only uses the computer, so it runs beside camera jobs rather than instead of them
         self.stacking = Jobs(self.hub, event="stacking")
+        # Plate solving and drawing a chart only use the computer, like stacking
+        self.charting = Jobs(self.hub, event="charting")
+        self.previews = OrderedDict()
+        self.previews_lock = threading.Lock()
         self.series_lock = threading.Lock()
         # library.toml is read and written from the capture, stacking and request threads
         self.library_lock = threading.Lock()
@@ -410,8 +459,10 @@ class App:
             self.check_system(cpu, root)
 
     def check_system(self, cpu, root="/"):
+        disk = shutil.disk_usage(self.root)
+        # Used out of what is usable, rounded up, as df shows it, leaving out the space reserved for the system
         self.hub.publish("system", cpu=cpu.percent(), memory=memory_percent(root), temperature=acpi_temperature(root),
-                         disk_free=shutil.disk_usage(self.root).free)
+                         disk=math.ceil(100 * disk.used / (disk.used + disk.free)))
 
     def check_status(self):
         model = battery = None
@@ -684,6 +735,9 @@ class App:
             if item is None:
                 return
             if len(item) == 1:
+                # A series that failed or was stopped before its first frame left no directory behind
+                if not item[0].is_dir():
+                    continue
                 self.save_stack(item[0])
                 self.series_master(item[0])
                 # Last, once nothing else writes into the series, so its time in the library is the final one
@@ -951,8 +1005,247 @@ class App:
         self.hub.log(f"Saved {prefix}-stack.fit and .png in {lights}")
         self.hub.publish("calibrated", directory=lights, file=f"{prefix}-stack.fit", image=image,
                          darks=chosen["dark"], flats=chosen["flat"], rgb=options["rgb"], deband=options["deband"],
-                         library=[kind for kind, name in (("dark", darks), ("flat", flats)) if name == "library"],
                          unmatched=unmatched)
+
+    # Library
+
+    def library_series(self):
+        """Return each series of library.toml whose directory is still there, newest first, with what it holds."""
+        try:
+            entries = self.read_library()
+        except ValueError as exc:
+            raise RequestError(str(exc), 500) from exc
+        return [self.series_summary(name, entries[name]) for name in sorted(entries, reverse=True)
+                if (self.root / name).is_dir()]
+
+    def series_summary(self, name, section):
+        directory = self.root / name
+        kind = library.kind(name)
+        master = library.master_path(self.root, name) if kind in library.MASTERS else None
+        return {
+            "name": name, "kind": kind,
+            "section": {key: value.isoformat() if isinstance(value, datetime) else value for key, value in section.items()},
+            "frames": len(self.frame_files(name)),
+            "images": [f"{name}{suffix}" for suffix in SERIES_IMAGES if (directory / f"{name}{suffix}").exists()],
+            "master": master.name if master is not None and master.exists() else None,
+        }
+
+    def library_entry(self, name):
+        """Return a series picked in the Library tab, refusing any name that is not a series directory."""
+        if library.kind(name) is None or not (self.root / name).is_dir():
+            raise RequestError(f"No series named {name}", 404)
+        try:
+            section = self.read_library().get(name, {})
+        except ValueError as exc:
+            raise RequestError(str(exc), 500) from exc
+        stacked = self.latest_stack(name)
+        return {**self.series_summary(name, section), "frame_names": [path.name for path in self.frame_files(name)],
+                "chart": self.chart_state(name),
+                # The stack the tab shows is the one charted and located in
+                "stack": None if stacked is None else stacked.with_suffix(".png").name,
+                "calibration": None if stacked is None else stack_calibration(fits.getheader(stacked))}
+
+    def chart_state(self, name):
+        """Tell whether a light series' chart is current, missing or older than its image, or None for another kind."""
+        if library.kind(name) != "light" or not self.frame_files(name):
+            return None
+        chart_file = self.root / name / f"{name}-chart.png"
+        if not chart_file.exists():
+            return "missing"
+        # Current only when drawn from the image the series is charted from now, as it is now: a stack made since, or
+        # even while the chart was drawn, is a better image to chart than the frame or stack it was drawn from
+        with Image.open(chart_file) as drawn:
+            recorded = drawn.text.get(CHART_SOURCE)
+        return "current" if recorded == source_stamp(self.chart_source(name)) else "stale"
+
+    def frame_files(self, name):
+        """Return a series' exposures: its RAW files, and its FITS frames without one."""
+        directory = self.root / name
+        raws = library.raw_files(directory)
+        stems = {path.stem for path in raws}
+        frames = [path for path in directory.glob("*.fit") if library.is_frame(path) and path.stem not in stems]
+        return sorted(raws + frames)
+
+    def library_image(self, name, file):
+        """Return a PNG of a series' stack, live stack, chart, master or frame, small enough for a browser."""
+        entry = self.library_entry(name)
+        path = self.root / name / file
+        if file in entry["images"]:
+            return self.preview(path, lambda: preview_file(path))
+        if file == entry["master"] or file in entry["frame_names"]:
+            return self.preview(path, lambda: preview_png(*self.displayed(path)))
+        raise RequestError(f"No image named {file} in {name}", 404)
+
+    @staticmethod
+    def displayed(path):
+        data, _, _ = read_image(path)
+        return (data, *display_limits(data))
+
+    def preview(self, path, render):
+        """Return a rendered preview, rendering it again only once its file changes."""
+        key = (str(path), path.stat().st_mtime_ns)
+        with self.previews_lock:
+            if key in self.previews:
+                self.previews.move_to_end(key)
+                return self.previews[key]
+        image = render()
+        with self.previews_lock:
+            self.previews[key] = image
+            while len(self.previews) > PREVIEWS:
+                self.previews.popitem(last=False)
+        return image
+
+    def edit_series(self, body):
+        """Set the camera and optics of a series, and of the other lights and flats of its night with that camera."""
+        name = body.get("series")
+        if not isinstance(name, str):
+            raise RequestError("Choose a series to edit")
+        self.library_entry(name)
+        if self.capturing == name:
+            raise RequestError(f"{name} is being captured", 409)
+        # Every value is required, so an edit never takes one out of a series, nor of the others of its night
+        values = {}
+        for key in ("camera", "scope"):
+            value = body.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise RequestError(f"Give the {key}")
+            values[key] = value.strip()
+        for key, unit in (("focal", "focal length in mm"), ("aperture", "aperture as an f-number")):
+            value = body.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+                raise RequestError(f"Give the {unit}, greater than 0")
+            values[key] = library.number(value)
+        with self.library_lock:
+            entries = library.load(self.root)
+            if name not in entries:
+                raise RequestError(f"{name} has no frames described in {library.NAME} yet", 409)
+            names = [name]
+            if body.get("night"):
+                # The lights and flats of a night through the same camera share its optics, which darks do not use
+                camera = entries[name].get("camera")
+                names += [other for other, section in entries.items()
+                          if other != name and library.kind(other) in ("light", "flat")
+                          and library.night(other) == library.night(name) and section.get("camera") == camera
+                          and (self.root / other).is_dir() and other != self.capturing]
+            library.edit(self.root, names, values)
+        self.hub.log(f"Set the camera and optics of {', '.join(names)}")
+        return {"ok": True, "series": names}
+
+    def delete_series(self, body):
+        """Delete a series directory, with its frames, stacks, master and chart, and its section in library.toml."""
+        name = body.get("series")
+        if not isinstance(name, str):
+            raise RequestError("Choose a series to delete")
+        self.library_entry(name)
+        # A capture writes into its series, and a stack or chart may be reading any of them
+        if self.capturing == name:
+            raise RequestError(f"{name} is being captured", 409)
+        for jobs in (self.stacking, self.charting):
+            if jobs.running():
+                raise RequestError(f"Wait for the {jobs.running()} to end before deleting a series", 409)
+        shutil.rmtree(self.root / name)
+        with self.library_lock:
+            library.remove(self.root, name)
+        self.hub.log(f"Deleted {name}")
+        return {"ok": True}
+
+    def chart_start(self, body):
+        name = body.get("series")
+        if not isinstance(name, str) or library.kind(name) != "light":
+            raise RequestError("Choose a light series to chart")
+        self.library_entry(name)
+        self.chart_source(name)
+        self.charting.start("chart", lambda stop: self.chart_series(name))
+        return {"ok": True}
+
+    def latest_stack(self, name):
+        """Return the most recent calibrated stack of a series, gray or color, as a FITS path, or None."""
+        stacks = [path for path in (self.root / name / f"{name}-stack.fit", self.root / name / f"{name}-rgb-stack.fit")
+                  if path.exists()]
+        return max(stacks, key=lambda path: path.stat().st_mtime, default=None)
+
+    def chart_source(self, name):
+        """Return the image to plate-solve for a series' chart: its latest stack, or else its middle frame."""
+        stacked = self.latest_stack(name)
+        if stacked is not None:
+            return stacked
+        frames = self.frame_files(name)
+        if not frames:
+            raise RequestError(f"No frames in {name} yet")
+        return frames[len(frames) // 2]
+
+    def solved_image(self, source, temporary):
+        """Plate-solve the image a series is charted from, and return its solved copy."""
+        # The solution is kept beside the image, so it is only solved once
+        return solve_image(source, temporary, self.timezone, *self.scale, keep_solution=True, camera=self.camera)
+
+    def chart_series(self, name):
+        """Plate-solve a series and draw where it lies in the sky, over the star chart, as <series>-chart.png."""
+        source = self.chart_source(name)
+        # Taken before solving, so a stack saved meanwhile shows the chart was drawn from another image
+        stamp = source_stamp(source)
+        self.hub.log(f"Plate-solving {source.name} to chart {name}")
+        with tempfile.TemporaryDirectory(prefix="astro-chart-") as temporary:
+            header = fits.getheader(self.solved_image(source, temporary))
+        time = Time(header["DATE-AVG"], format="isot", scale="utc")
+        horizon = moon = bodies = None
+        if self.observer is not None:
+            horizon, moon = chart.horizon_and_moon(self.observer, time)
+            bodies = chart.solar_system(self.observer, time)
+        output = self.root / name / f"{name}-chart.png"
+        # Drawn under another name first, so a server stopped meanwhile never leaves half a chart in its place
+        temporary = output.with_name(f".{name}-chart.tmp.png")
+        # The image itself shows above the chart, so the chart only outlines where it lies
+        chart.draw_chart([chart.footprint(header)], temporary, horizon=horizon, moon=moon, bodies=bodies,
+                         title=name, metadata={CHART_SOURCE: stamp})
+        temporary.replace(output)
+        self.hub.log(f"Saved {output.name} in {name}")
+        self.hub.publish("chart", series=name, file=output.name)
+
+    def locate(self, body):
+        """Tell whether a star, deep-sky object or Solar System body is in a charted light series, and show it."""
+        name, query = body.get("series"), body.get("query")
+        if not isinstance(name, str) or library.kind(name) != "light":
+            raise RequestError("Choose a light series")
+        if not isinstance(query, str) or not query.strip():
+            raise RequestError("Name a star, deep-sky object or Solar System body")
+        query = query.strip()
+        if self.library_entry(name)["chart"] != "current":
+            raise RequestError(f"{name} is located from its chart, which is not drawn yet")
+        with tempfile.TemporaryDirectory(prefix="astro-locate-") as temporary:
+            source = self.chart_source(name)
+            solved = self.solved_image(source, temporary)
+            header = fits.getheader(solved)
+            pixels, wcs = chart.render_image(source, solved)
+        time = Time(header["DATE-AVG"], format="isot", scale="utc")
+        target, ra, dec = self.target_position(query, time)
+        outline = chart.footprint(header)
+        if not chart.contains(header, outline, ra, dec):
+            center = chart.chart_center([outline])
+            away = float(chart.separation(np.array([ra]), np.array([dec]), center)[0])
+            return {"inside": False, "name": target, "away": round(away, 1)}
+        x, y = (float(value) for value in wcs.world_to_pixel_values(ra, dec))
+        image = self.images.put("locate", locate_png(pixels, x, y))
+        return {"inside": True, "name": target, "x": round(x), "y": round(y), "image": image}
+
+    def target_position(self, query, time):
+        """Return a target's name, RA and Dec at a time, from the catalogs or else from Horizons."""
+        try:
+            fixed = resolve(query)
+        except AmbiguousObject as exc:
+            raise RequestError(str(exc)) from exc
+        except SystemExit as exc:
+            raise RequestError(str(exc), 500) from exc
+        if fixed is not None:
+            return fixed.label, fixed.ra, fixed.dec
+        if self.observer is None:
+            raise RequestError(f"{query} is not a star or deep-sky object, and Solar System bodies need the observer "
+                               "position in config.toml")
+        try:
+            result = get_ephemerides(query, self.observer, [time.jd])
+        except Exception as exc:
+            raise RequestError(f"Could not find {query}: {error_text(exc)}", 502) from exc
+        return str(result["targetname"][0]), float(result["RA"][0]), float(result["DEC"][0])
 
     # Weather and visible bodies
 
@@ -1128,6 +1421,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, self.app.config())
         elif path == "/api/directories":
             self.send_json(200, self.app.directories())
+        elif path.startswith("/api/library"):
+            self.send_library(path)
         elif path == "/api/events":
             self.stream_events()
         elif path.startswith("/api/image/"):
@@ -1150,6 +1445,10 @@ class Handler(BaseHTTPRequestHandler):
             "/api/stack/start": self.app.stack_start,
             "/api/stop": self.app.stop,
             "/api/camera/refresh": self.app.refresh_camera,
+            "/api/library/chart": self.app.chart_start,
+            "/api/library/locate": self.app.locate,
+            "/api/library/delete": self.app.delete_series,
+            "/api/library/edit": self.app.edit_series,
         }
         route = routes.get(urlsplit(self.path).path)
         try:
@@ -1164,6 +1463,22 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise RequestError("The request body must be a JSON object")
             self.send_json(200, route(body))
+        except RequestError as exc:
+            self.send_json(exc.status, {"error": str(exc)})
+
+    def send_library(self, path):
+        """Answer /api/library with every series, /api/library/<series> with one, and /api/library/<series>/<file>
+        with an image of it."""
+        parts = [unquote(part) for part in path.removeprefix("/api/library").split("/") if part]
+        try:
+            if not parts:
+                self.send_json(200, self.app.library_series())
+            elif len(parts) == 1:
+                self.send_json(200, self.app.library_entry(parts[0]))
+            elif len(parts) == 2:
+                self.send(200, self.app.library_image(*parts), "image/png")
+            else:
+                raise RequestError("Not found", 404)
         except RequestError as exc:
             self.send_json(exc.status, {"error": str(exc)})
 

@@ -2,11 +2,12 @@ import argparse
 import json
 from pathlib import Path
 import re
+import sys
 import tempfile
 
 import matplotlib
 from matplotlib import patheffects
-import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 import numpy as np
 from astropy import units as u
 from astropy.coordinates import AltAz, EarthLocation, SkyCoord, UnitSphericalRepresentation, get_body, get_constellation
@@ -20,6 +21,7 @@ from astro.lib.catalog import AmbiguousObject, resolve
 from astro.lib.color import read_rgb, read_saturation, render_rgb
 from astro.lib.config import add_observer_arguments, camera_timezone, data_path, observer_location, solve_scale
 from astro.locate import get_ephemerides, solve_image
+from astro import visible
 
 CATALOG = data_path()
 WIDTH, HEIGHT = 1200, 900
@@ -32,6 +34,9 @@ MUTED = "#c3c2b7"
 GRID = "#383835"
 FIGURES = "#5f5e5a"
 NAMES = "#8a8983"
+# Planets and asteroids brighter than this are drawn on a chart of a series
+BODY_MAGNITUDE = 10
+BODIES = "#e0b45a"
 SERIES = ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300"]
 
 def unit_vectors(ra, dec):
@@ -231,15 +236,34 @@ def horizon_and_moon(observer, time):
         moon = SkyCoord(moon.frame.realize_frame(moon.represent_as(UnitSphericalRepresentation))).icrs
     return (horizon.ra.deg, horizon.dec.deg), (float(moon.ra.deg), float(moon.dec.deg))
 
+def solar_system(observer, time, magnitude=BODY_MAGNITUDE):
+    """Return the planets and asteroids brighter than a magnitude at a time, as (name, kind, ra, dec)."""
+    location = EarthLocation.from_geodetic(observer["lon"] * u.deg, observer["lat"] * u.deg, observer["elevation"] * u.km)
+    try:
+        data = visible.load_minor_bodies(update=False)
+    except SystemExit as exc:
+        # Without orbital elements, the planets are still worth drawing
+        print(f"Drawing the planets only: {exc}", file=sys.stderr)
+        data = {"asteroids": [], "comets": []}
+    # Bundled Earth rotation data is accurate enough for a chart
+    with iers.conf.set_temp("auto_download", False), iers.conf.set_temp("auto_max_age", None), \
+            iers.conf.set_temp("iers_degraded_accuracy", "warn"):
+        frame = AltAz(obstime=time, location=location)
+        bodies = visible.major_bodies(time, location, frame) + visible.minor_bodies(data, time, frame)
+    # JPL names asteroids with their provisional designation, as 4 Vesta (A807 FA)
+    return [(re.sub(r"\s*\(.*\)$", "", body["name"]), body["kind"], body["ra"] * 15, body["dec"])
+            for body in bodies if body["kind"] in ("planet", "asteroid") and body["mag"] <= magnitude]
+
 def draw_chart(outlines, output, labels=None, fov=None, magnitude=6.0, track=None, title=None, images=None,
-               horizon=None, moon=None):
+               horizon=None, moon=None, bodies=None, metadata=None):
     center = chart_center(outlines)
     if fov is None:
         fov = default_fov(outlines, center)
     wcs = chart_wcs(center, fov)
     reach = chart_reach(wcs)
 
-    fig = plt.figure(figsize=(12, 9), facecolor=SURFACE)
+    # A figure of its own rather than pyplot's, so the server can draw charts from its threads
+    fig = Figure(figsize=(12, 9), facecolor=SURFACE)
     ax = fig.add_subplot(projection=wcs)
     ax.set_facecolor(SURFACE)
     ax.set_xlim(-0.5, WIDTH - 0.5)
@@ -277,6 +301,16 @@ def draw_chart(outlines, output, labels=None, fov=None, magnitude=6.0, track=Non
         x, y = wcs.world_to_pixel_values(*moon)
         ax.scatter([x], [y], s=200, color=TEXT, edgecolors=SURFACE, zorder=4)
         ax.annotate("Moon", (x, y), xytext=(12, 12), textcoords="offset points", color=TEXT, fontsize=10, zorder=4,
+                    path_effects=[patheffects.withStroke(linewidth=3, foreground=SURFACE)])
+
+    for name, kind, ra, dec in bodies or []:
+        if separation(np.array([ra]), np.array([dec]), center)[0] > reach:
+            continue
+        x, y = wcs.world_to_pixel_values(ra, dec)
+        if not inside(x, y):
+            continue
+        ax.scatter([x], [y], s=70 if kind == "planet" else 25, color=BODIES, edgecolors=SURFACE, zorder=4)
+        ax.annotate(name, (x, y), xytext=(8, 6), textcoords="offset points", color=BODIES, fontsize=9, zorder=4,
                     path_effects=[patheffects.withStroke(linewidth=3, foreground=SURFACE)])
 
     if fov <= WIDE:
@@ -317,8 +351,7 @@ def draw_chart(outlines, output, labels=None, fov=None, magnitude=6.0, track=Non
         title = get_constellation(SkyCoord(*center, unit="deg"))
     ax.set_title(title, color=TEXT)
 
-    fig.savefig(output, dpi=150, bbox_inches="tight", facecolor=SURFACE)
-    plt.close(fig)
+    fig.savefig(output, dpi=150, bbox_inches="tight", facecolor=SURFACE, metadata=metadata)
     return output
 
 def local_time(time, timezone):

@@ -11,6 +11,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import matplotlib
+from matplotlib.figure import Figure
 matplotlib.use("Agg")
 
 import numpy as np
@@ -68,9 +69,13 @@ class ChartTests(unittest.TestCase):
 
     def render(self, outlines, **kwargs):
         figures = []
-        with patch.object(chart.plt, "close", side_effect=figures.append):
+
+        def figure(*args, **options):
+            figures.append(Figure(*args, **options))
+            return figures[-1]
+
+        with patch.object(chart, "Figure", side_effect=figure):
             chart.draw_chart(outlines, self.path / "chart.png", **kwargs)
-        self.addCleanup(lambda: [matplotlib.pyplot.close(figure) for figure in figures])
         return figures[0].axes[0]
 
     def test_footprint_follows_rotated_image_edges(self):
@@ -153,6 +158,18 @@ class ChartTests(unittest.TestCase):
         self.assertEqual({line.get_color() for line in ax.lines[-len(outlines):]}, {chart.SERIES[0]})
         self.assertIsNone(ax.get_legend())
 
+    def test_planets_and_asteroids_in_the_chart_are_marked_and_named(self):
+        bodies = [("Jupiter", "planet", 57.5, 24.5), ("4 Vesta", "asteroid", 56.0, 23.5), ("Mars", "planet", 240, -20)]
+        ax = self.render([chart.footprint(make_header())], fov=20, bodies=bodies)
+        self.assertEqual(sorted(text.get_text() for text in ax.texts if text.get_text() in ("Jupiter", "4 Vesta", "Mars")),
+                         ["4 Vesta", "Jupiter"])
+
+    def test_a_chart_keeps_the_text_fields_it_is_given(self):
+        from PIL import Image
+        self.render([chart.footprint(make_header())], metadata={"Astro source": "frame1.fit 123"})
+        with Image.open(self.path / "chart.png") as drawn:
+            self.assertEqual(drawn.text["Astro source"], "frame1.fit 123")
+
     def test_wide_charts_leave_out_constellation_names(self):
         ax = self.render([chart.footprint(make_header())], fov=chart.WIDE + 1)
         self.assertEqual(len(ax.texts), 0)
@@ -201,6 +218,35 @@ class ChartTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as raised:
             self.render([chart.footprint(make_header())])
         self.assertIn("astro download", str(raised.exception))
+
+class SolarSystemTests(unittest.TestCase):
+    OBSERVER = {"lat": 51.18, "lon": -1.83, "elevation": 0.1}
+    TIME = Time("2026-11-07T20:11:00", scale="utc")
+    # Vesta, bright, and an asteroid too far and small to reach magnitude 10
+    ASTEROIDS = [["4 Vesta (A807 FA)", "2.151", "0.0894", "2460443.6", "7.14", "103.8", "151.5", "3.25", "0.32"],
+                 ["99999 Faint (2000 AA)", "4.9", "0.05", "2460000.5", "10", "50", "60", "13.5", "0.15"]]
+
+    def test_planets_and_asteroids_brighter_than_magnitude_10_are_found(self):
+        data = {"downloaded": "2026-11-07T00:00:00", "asteroids": self.ASTEROIDS, "comets": []}
+        with patch.object(chart.visible, "load_minor_bodies", return_value=data):
+            bodies = chart.solar_system(self.OBSERVER, self.TIME)
+        names = [name for name, _, _, _ in bodies]
+        self.assertEqual([name for name, kind, _, _ in bodies if kind == "planet"],
+                         ["Mercury", "Venus", "Mars", "Jupiter", "Saturn", "Uranus", "Neptune"])
+        # Named without their provisional designation, and the Moon left to the chart's own marker
+        self.assertIn("4 Vesta", names)
+        self.assertNotIn("99999 Faint", names)
+        self.assertNotIn("Moon", names)
+        saturn = next(body for body in bodies if body[0] == "Saturn")
+        self.assertAlmostEqual(saturn[2], 8.5, delta=2)
+
+    def test_without_orbital_elements_the_planets_are_still_found(self):
+        with patch.object(chart.visible, "load_minor_bodies", side_effect=SystemExit("No cached orbital elements")), \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            bodies = chart.solar_system(self.OBSERVER, self.TIME)
+        self.assertEqual({kind for _, kind, _, _ in bodies}, {"planet"})
+        self.assertIn("Drawing the planets only", errors.getvalue())
+
 
 class DescribeTimesTests(unittest.TestCase):
     paris = ZoneInfo("Europe/Paris")

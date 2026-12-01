@@ -26,6 +26,10 @@ MASTERS = {"dark": "dark.fit", "flat": "flat.fit"}
 # A dark only calibrates lights taken with the same sensor settings, and a flat lights taken through the same optics
 DARK_KEYS = ("camera", "iso", "shutter")
 FLAT_KEYS = ("camera", "scope", "focal", "aperture")
+# What every frame of a series shares, kept once known, so a value written by hand outlives new frames
+SETTINGS = ("camera", "scope", "focal", "shutter", "aperture", "iso")
+# What a camera may not record, as through a telescope or a lens without contacts, and is then written by hand
+EDITABLE = ("camera", "scope", "focal", "aperture")
 
 
 class LibraryError(ValueError):
@@ -171,6 +175,28 @@ def save(root, library):
     temporary.replace(path)
 
 
+def night(name):
+    """Return the date of the night a series was taken in: one after midnight belongs to the evening before."""
+    taken = datetime.strptime(name[:13], "%Y%m%d-%H%M")
+    return (taken - timedelta(days=1) if taken.hour < 12 else taken).date()
+
+
+def edit(root, names, values):
+    """Set the camera and optics of series, as {key: value}."""
+    entries = load(root)
+    for name in names:
+        entries[name].update(values)
+    save(root, entries)
+    return entries
+
+
+def remove(root, name):
+    """Take a series' section out of the library, as when its directory is deleted."""
+    entries = load(root)
+    if entries.pop(name, None) is not None:
+        save(root, entries)
+
+
 def record(root, name, skip=()):
     """Describe one series again from its frames, as when the series ends, and any other that changed."""
     return update(root, skip=skip, force=(name,))
@@ -207,7 +233,9 @@ def update(root, skip=(), force=(), problems=None):
                 problems.append((name, str(exc)))
             continue
         if section is not None:
-            library[name], changed = {**section, "updated": observed}, True
+            # The frames only fill in the settings the section lacks, and give the temperature of them all
+            kept = {key: value for key, value in (known or {}).items() if key in SETTINGS}
+            library[name], changed = {**section, **kept, "updated": observed}, True
     if changed:
         save(root, library)
     return library

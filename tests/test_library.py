@@ -179,7 +179,7 @@ class FileTests(LibraryCase):
             entries = library.update(self.root)
         self.assertEqual(entries["20261127-2350-dark"]["temperature"], 28)
 
-    def test_a_series_edited_by_hand_is_kept_until_its_frames_change(self):
+    def test_settings_written_by_hand_outlive_new_frames(self):
         directory = self.series("20261127-2350-dark", raws=1)
         library.save(self.root, {"20261127-2350-dark": {"camera": "edited by hand"}})
         with patch.object(library, "read_tags", side_effect=AssertionError("read again")):
@@ -190,7 +190,21 @@ class FileTests(LibraryCase):
             self.assertEqual(library.update(self.root)["20261127-2350-dark"]["camera"], "edited again")
         (directory / "IMG_0001.CR2").write_text("raw")
         with patch.object(library, "read_tags", return_value=tags()):
+            section = library.update(self.root)["20261127-2350-dark"]
+        # The frames fill in what the section lacks and give its temperature, but leave the camera written by hand
+        self.assertEqual((section["camera"], section["iso"], section["temperature"]), ("edited again", 800, 18))
+        # A setting taken out of the section comes back from the frames
+        del section["camera"]
+        library.save(self.root, {"20261127-2350-dark": section})
+        (directory / "IMG_0002.CR2").write_text("raw")
+        with patch.object(library, "read_tags", return_value=tags()):
             self.assertEqual(library.update(self.root)["20261127-2350-dark"]["camera"], "Canon EOS 600D")
+
+    def test_a_night_runs_from_noon_to_noon(self):
+        for name, night in [("20261127-2130-light", "2026-11-27"), ("20261128-0130-dark", "2026-11-27"),
+                            ("20261128-1159-flat", "2026-11-27"), ("20261128-1200-flat", "2026-11-28")]:
+            with self.subTest(name=name):
+                self.assertEqual(str(library.night(name)), night)
 
     def test_a_damaged_series_is_reported_and_the_others_described(self):
         damaged = self.root / "20261127-2130-flat"
