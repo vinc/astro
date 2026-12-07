@@ -54,7 +54,8 @@ def noise_floor(path):
     return 0.5 if Path(path).suffix.lower() in {".jpg", ".jpeg"} else 0.0
 
 def measure_stars(data, saturated=None, radius=12, max_stars=20, min_noise=0.0):
-    background, _, noise = sigma_clipped_stats(data)
+    # A pixel in 16 gives the sky level and noise as well as all of them, in a fraction of the time
+    background, _, noise = sigma_clipped_stats(data[::4, ::4])
     noise = max(float(noise), min_noise)
     inner = data[1:-1, 1:-1]
     peaks = np.isfinite(inner) & (inner > background + 8 * noise)

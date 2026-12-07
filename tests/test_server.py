@@ -473,6 +473,68 @@ class CaptureServerTests(ServerCase):
         self.assertEqual(section,
                          {"camera": "Canon EOS 600D", "shutter": "5", "iso": 1600})
 
+    def test_each_frame_shows_the_camera_preview_at_once(self):
+        from io import BytesIO
+        from PIL import Image
+        jpeg = BytesIO()
+        Image.new("RGB", (3200, 2000), "gray").save(jpeg, "JPEG")
+        thumbnail = type("Thumbnail", (), {"format": server.rawpy.ThumbFormat.JPEG, "data": jpeg.getvalue()})
+        raw = unittest.mock.MagicMock()
+        raw.__enter__.return_value.extract_thumb.return_value = thumbnail
+        shown = []
+        publish = self.app.hub.publish
+
+        def record(kind, /, **data):
+            if kind == "frame":
+                shown.append(data)
+            publish(kind, **data)
+
+        release = threading.Event()
+        convert_frame = self.fake_convert
+        with patch.object(server.rawpy, "imread", return_value=raw), \
+                patch.object(self.app.hub, "publish", side_effect=record), \
+                patch.object(convert, "convert", side_effect=lambda path, tz: release.wait(30) and convert_frame(path, tz)):
+            self.post("/api/capture/start", {"frames": 2})
+            self.app.jobs.join(timeout=60)
+            # The last frame shows while the first is still being processed
+            self.wait_for(lambda: any(event["name"] == "20261127-210000-002.CR2" for event in shown))
+            self.assertTrue(all(event["name"].endswith(".CR2") for event in shown))
+            image, content_type = self.app.images.get("frame")
+            self.assertEqual(content_type, "image/jpeg")
+            with Image.open(BytesIO(image)) as preview:
+                self.assertEqual(preview.size, (server.PREVIEW_WIDTH, 1000))
+            release.set()
+            self.wait_for(lambda: all(row["status"] == "stacked" for row in self.latest("series")["frames"]))
+        # Only the latest frame's own stretch replaced the camera's preview
+        self.assertEqual([event["name"] for event in shown if event["name"].endswith(".fit")], ["20261127-210000-002.fit"])
+
+    def test_starting_a_job_leaves_a_finished_series_unprocessed(self):
+        release = threading.Event()
+        convert_frame = self.fake_convert
+        with patch.object(convert, "convert", side_effect=lambda path, tz: release.wait(30) and convert_frame(path, tz)):
+            for kind in ("light", "dark"):
+                status, result = self.post("/api/capture/start", {"frames": 3, "kind": kind})
+                self.assertEqual(status, 200, result)
+                self.app.jobs.join(timeout=60)
+            lights, darks = (next(self.app.root.glob(f"*-{kind}")) for kind in ("light", "dark"))
+            # The first frame of the lights is being processed; starting to focus leaves the rest
+            with patch.object(self.app.jobs, "start"):
+                self.assertEqual(self.post("/api/focus/start", {"live": True})[0], 200)
+            release.set()
+            self.wait_for(lambda: darks.name in library.load(self.app.root))
+        self.assertEqual([row["status"] for row in self.latest("series")["frames"]], ["skipped"] * 3)
+        # The lights keep their live stack as far as it got, and the darks make their master once used
+        self.assertEqual(fits.getheader(lights / f"{lights.name}-live-stack.fit")["NCOMBINE"], 1)
+        self.assertFalse((darks / "dark.fit").exists())
+        self.assertIn(f"Leaving the frames of {lights.name} still waiting unprocessed",
+                      [event["text"] for event in self.app.hub.logs])
+        # A series still being captured is left alone
+        self.app.capturing = "20261127-2300-light"
+        with self.app.backlog_lock:
+            self.app.pending.add(self.app.root / "20261127-2300-light")
+        self.app.drop_backlog()
+        self.assertEqual(self.app.dropped, set())
+
     def test_a_dark_series_keeps_its_master_once_it_ends(self):
         directory = self.run_series(frames=3, kind="dark")
         self.wait_for(lambda: (directory / "dark.fit").exists())

@@ -26,6 +26,7 @@ from matplotlib import image as mpimage, style
 from matplotlib.figure import Figure
 from matplotlib.patches import Circle
 from PIL import Image
+import rawpy
 import numpy as np
 
 from astro import capture as capture_command, center, chart, convert, focus, stack, visible, weather
@@ -167,21 +168,23 @@ class Timestamped:
 
 
 class Images:
-    """The latest rendered PNG of each view, numbered so browsers can tell when one changes."""
+    """The latest rendered image of each view, PNG or JPEG, numbered so browsers can tell when one changes."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.images = {}
 
-    def put(self, name, data):
+    def put(self, name, data, content_type="image/png"):
         with self.lock:
-            version = self.images.get(name, (0, b""))[0] + 1
-            self.images[name] = (version, data)
+            version = self.images.get(name, (0,))[0] + 1
+            self.images[name] = (version, data, content_type)
             return f"/api/image/{name}?v={version}"
 
     def get(self, name):
+        """Return an image and its content type, or None."""
         with self.lock:
-            return self.images.get(name, (0, None))[1]
+            entry = self.images.get(name)
+            return None if entry is None else entry[1:]
 
 
 class Jobs:
@@ -322,7 +325,9 @@ def shrink(data):
 def preview_png(data, low, high):
     """Return an image as a gray PNG between two levels, small enough for a browser."""
     output = io.BytesIO()
-    mpimage.imsave(output, np.nan_to_num(shrink(data), nan=low), cmap="gray", vmin=low, vmax=high, format="png")
+    # Sent straight to a browser on the local network, so compressed fast rather than small
+    mpimage.imsave(output, np.nan_to_num(shrink(data), nan=low), cmap="gray", vmin=low, vmax=high, format="png",
+                   pil_kwargs={"compress_level": 1})
     return output.getvalue()
 
 
@@ -344,6 +349,26 @@ def stack_calibration(header):
         # A master is recorded as <series>/<kind>.fit; frames given to the stack command only by their number
         calibration[f"{kind}s"] = master.split("/")[0] if master else header.get(count) or None
     return calibration
+
+
+def embedded_preview(path):
+    """Return the JPEG a camera embeds in its RAW file, scaled for a browser, or None when it cannot be read."""
+    try:
+        with rawpy.imread(str(path)) as raw:
+            thumbnail = raw.extract_thumb()
+    # A file cut short, or one without a preview, simply shows once processed
+    except rawpy.LibRawError:
+        return None
+    if thumbnail.format != rawpy.ThumbFormat.JPEG:
+        return None
+    with Image.open(io.BytesIO(thumbnail.data)) as image:
+        # Decoding at a reduced scale reads a 5184 pixel wide JPEG in a fraction of the time
+        image.draft("RGB", (PREVIEW_WIDTH, PREVIEW_WIDTH))
+        image = image.convert("RGB")
+    image.thumbnail((PREVIEW_WIDTH, PREVIEW_WIDTH))
+    output = io.BytesIO()
+    image.save(output, "JPEG", quality=85)
+    return output.getvalue()
 
 
 def source_stamp(path):
@@ -397,6 +422,12 @@ class App:
         self.stack_settings = {"deband": 1.0} if stack_settings is None else stack_settings
         # Captured frames wait here to be converted, measured and stacked, so the camera never waits for them
         self.processing = queue.Queue()
+        # The last frame the camera delivered, whose preview the Capture tab shows
+        self.latest_frame = None
+        # The series with frames still waiting, and those whose frames are left unprocessed once a new job starts
+        self.backlog_lock = threading.Lock()
+        self.pending = set()
+        self.dropped = set()
         self.convert_lock = threading.Lock()
         # Stacking only uses the computer, so it runs beside camera jobs rather than instead of them
         self.stacking = Jobs(self.hub, event="stacking")
@@ -528,6 +559,7 @@ class App:
         if not live:
             shutterspeed = self.camera_setting("shutterspeed", shutterspeed)
         interval = number(body, "interval", 1, minimum=0)
+        self.drop_backlog()
         self.jobs.start("focus", lambda stop: self.focus_loop(stop, live, zoom, iso, shutterspeed, interval))
         return {"ok": True}
 
@@ -562,6 +594,7 @@ class App:
         samples = integer(body, "samples", 3, minimum=1)
         zoom = choice(body, "zoom", ZOOMS, 5)
         iso = self.camera_setting("iso", text(body, "iso", self.focus_settings["iso"]))
+        self.drop_backlog()
         self.jobs.start("autofocus", lambda stop: self.autofocus(stop, span, step, zoom, iso, samples))
         return {"ok": True}
 
@@ -628,6 +661,7 @@ class App:
             target = center.resolve_target(query, ra, dec)
         except AmbiguousObject as exc:
             raise RequestError(str(exc)) from exc
+        self.drop_backlog()
         self.jobs.start("center", lambda stop: self.center_loop(stop, target, settings, loop))
         return {"ok": True, "target": target.query}
 
@@ -677,6 +711,7 @@ class App:
         while directory.exists():
             number += 1
             directory = base.with_name(f"{base.name}-{number}")
+        self.drop_backlog()
         self.jobs.start("capture", lambda stop: self.capture(stop, directory, kind, settings))
         return {"ok": True, "directory": directory.name}
 
@@ -716,8 +751,19 @@ class App:
             rows = self.series["frames"]
             rows.append({"name": path.name, "status": "captured"})
             row = rows[-1]
+        self.latest_frame = path
+        with self.backlog_lock:
+            self.pending.add(directory)
         self.publish_series()
+        # The camera's own preview shows at once, beside the capture rather than in its way, whatever the backlog
+        threading.Thread(target=self.publish_embedded_preview, args=(path,), daemon=True).start()
         self.processing.put((path, directory, kind, row))
+
+    def publish_embedded_preview(self, path):
+        preview = embedded_preview(path)
+        # A newer frame may have arrived meanwhile, and its preview is the one to show
+        if preview is not None and path == self.latest_frame:
+            self.hub.publish("frame", name=path.name, image=self.images.put("frame", preview, "image/jpeg"))
 
     def publish_series(self):
         with self.series_lock:
@@ -729,21 +775,47 @@ class App:
             row.update(values)
         self.publish_series()
 
+    def drop_backlog(self):
+        """Leave unprocessed the frames still waiting from series that have ended, as a new job starts.
+
+        Catching up on them would keep the computer busy, and the page behind, while the new job needs both. Their
+        RAW files stay, for the Stack tab to convert when they are stacked.
+        """
+        if self.capturing is not None:
+            return
+        with self.backlog_lock:
+            dropped = self.pending - self.dropped
+            self.dropped |= dropped
+        for directory in sorted(dropped):
+            self.hub.log(f"Leaving the frames of {directory.name} still waiting unprocessed")
+
     def process_frames(self):
         while True:
             item = self.processing.get()
             if item is None:
                 return
             if len(item) == 1:
+                directory = item[0]
+                with self.backlog_lock:
+                    self.pending.discard(directory)
+                    dropped = directory in self.dropped
+                    self.dropped.discard(directory)
                 # A series that failed or was stopped before its first frame left no directory behind
-                if not item[0].is_dir():
+                if not directory.is_dir():
                     continue
-                self.save_stack(item[0])
-                self.series_master(item[0])
+                # A series left unprocessed keeps its live stack as far as it got, and makes its master when used
+                self.save_stack(directory)
+                if not dropped:
+                    self.series_master(directory)
                 # Last, once nothing else writes into the series, so its time in the library is the final one
-                self.record_series(item[0].name)
+                self.record_series(directory.name)
                 continue
             path, directory, kind, row = item
+            with self.backlog_lock:
+                dropped = directory in self.dropped
+            if dropped:
+                self.update_row(row, status="skipped")
+                continue
             try:
                 self.process_frame(path, directory, kind, row)
             except Exception as exc:
@@ -762,8 +834,20 @@ class App:
             return convert.convert(path, self.timezone)
 
     def process_frame(self, path, directory, kind, row):
+        timings = []
+        started = time.monotonic()
+
+        def step(name):
+            # How long each step took, printed once the frame is done, to see where a slow computer spends its time
+            nonlocal started
+            now = time.monotonic()
+            timings.append(f"{name} {now - started:.1f} s")
+            started = now
+
         fits_path = self.convert_raw(path)
+        step("convert")
         data, stars, hfr, problem = focus.measure_frame(fits_path, self.radius)
+        step("measure")
         values = {"stars": len(stars), "background": float(np.nanmedian(data)), "status": "converted"}
         temperature = fits.getheader(fits_path).get("CCD-TEMP")
         if isinstance(temperature, (int, float)):
@@ -772,12 +856,17 @@ class App:
             values.update(hfr=hfr, hfr_text=focus.hfr_text(hfr, fits_path, self.camera))
         else:
             values["problem"] = problem
-        low, high = display_limits(data)
-        image = self.images.put("frame", preview_png(data, low, high))
-        self.hub.publish("frame", name=fits_path.name, image=image)
+        # The frame's own stretch shows faint stars better than the camera's preview, but only while it is the latest
+        if path == self.latest_frame:
+            low, high = display_limits(data)
+            image = self.images.put("frame", preview_png(data, low, high))
+            self.hub.publish("frame", name=fits_path.name, image=image)
+            step("preview")
         if kind == "light":
             values.update(self.stack_frame(fits_path, directory))
+            step("stack")
         self.update_row(row, **values)
+        print(f"  {path.name}: {', '.join(timings)}", flush=True)
 
     def stack_frame(self, fits_path, directory):
         """Add a light frame to the live stack of its series, returning how it went."""
@@ -1431,7 +1520,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(404, {"error": "No image yet"})
             else:
                 # Each version has its own URL, so browsers may keep it
-                self.send(200, image, "image/png", cache=True)
+                self.send(200, *image, cache=True)
         else:
             self.send_json(404, {"error": "Not found"})
 
