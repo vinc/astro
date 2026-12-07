@@ -328,7 +328,8 @@
         <label>Lights <select id="stack-lights"></select></label>
         <label>Darks <select id="stack-darks"></select></label>
         <label>Flats <select id="stack-flats"></select></label>
-        <label>Deband <input id="stack-deband" type="number" min="0" max="1" step="0.1"></label>
+        <label title="Share of the measured row banding to remove">Deband (%) <input id="stack-deband" type="number" min="0" max="100" step="10"></label>
+        <label title="Keep only what this share of the frames covers; 0 keeps the full field">Crop (%) <input id="stack-crop" type="number" min="0" max="100" step="10"></label>
         <label class="check"><input type="checkbox" id="stack-rgb"> Color</label>
         <button class="action primary" id="stack-start">Stack</button>
       </fieldset>
@@ -844,7 +845,7 @@ let lastSeries = null;
 function updateStackButton() {
   $("stack-start").disabled = stackingBusy || !$("stack-start").dataset.ready;
   // The series and settings of a running stack stay as they are until it ends
-  for (const id of ["stack-lights", "stack-darks", "stack-flats", "stack-deband", "stack-rgb"]) {
+  for (const id of ["stack-lights", "stack-darks", "stack-flats", "stack-deband", "stack-crop", "stack-rgb"]) {
     $(id).disabled = stackingBusy;
   }
 }
@@ -870,13 +871,16 @@ async function showStackOf(name) {
   const file = entry.stack;
   if (!file) return;
   showCalibrated();
-  $("calibrated-title").textContent = `${name}, saved as ${file.replace(/\.png$/, ".fit")}`;
+  let title = `${name}, saved as ${file.replace(/\.png$/, ".fit")}`;
+  if (entry.calibration) title += ` · ${calibrationText(entry.calibration)}`;
+  $("calibrated-title").textContent = title;
   $("calibrated-view").hidden = false;
   loadImage($("calibrated-view"), libraryImage(name, file));
 }
 
 function setupStack() {
   $("stack-deband").value = config.stack.deband;
+  $("stack-crop").value = config.stack.min_coverage;
   $("stack-lights").onchange = () => showStackOf($("stack-lights").value);
   $("stack-start").onclick = () => post("/api/stack/start", {
     lights: $("stack-lights").value,
@@ -884,6 +888,7 @@ function setupStack() {
     flats: $("stack-flats").value,
     rgb: $("stack-rgb").checked,
     deband: Number($("stack-deband").value || 0),
+    min_coverage: Number($("stack-crop").value || 0),
   });
   loadDirectories();
 }
@@ -922,7 +927,9 @@ function calibrationText(calibration) {
     if (typeof value === "number") return `${value} ${kind} frame${value === 1 ? "" : "s"}`;
     return `${kind[0].toUpperCase()}${kind.slice(1)}s from ${value}`;
   };
-  return [part("dark"), part("flat"), calibration.deband ? `Deband ${calibration.deband}` : "No debanding"].join(" · ");
+  const parts = [part("dark"), part("flat"), calibration.deband ? `Deband ${calibration.deband}%` : "No debanding"];
+  if (calibration.crop) parts.push(`Crop ${calibration.crop}%`);
+  return parts.join(" · ");
 }
 
 function settingsText(section, kind) {
@@ -1387,7 +1394,8 @@ const handlers = {
     const parts = [];
     if (event.darks !== "none") parts.push(`darks from ${event.darks}`);
     if (event.flats !== "none") parts.push(`flats from ${event.flats}`);
-    if (event.deband) parts.push(`deband ${event.deband}`);
+    if (event.deband) parts.push(`deband ${event.deband}%`);
+    if (event.min_coverage) parts.push(`crop ${event.min_coverage}%`);
     let title = `${event.directory}${parts.length ? ` with ${parts.join(" and ")}` : ""}, saved as ${event.file}`;
     if (event.unmatched.length) {
       title += `; no ${event.unmatched.map((kind) => `${kind}s`).join(" or ")} in the library suit it`;

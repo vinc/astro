@@ -45,7 +45,7 @@ A table named after a command holds that command's settings:
 | `[capture.light]`, `[capture.dark]`, `[capture.flat]` | The same keys, for one kind of frame |
 | `[focus]` | `shutterspeed`, `iso` |
 | `[center]` | `shutterspeed`, `iso` |
-| `[stack]` | `deband`: default for `--deband` and the server's calibrated stack |
+| `[stack]` | `deband`, `min_coverage`: defaults, in percent, for `--deband` and `--min-coverage`, and for the server's calibrated stack |
 | `[server]` | `host`, `port` |
 | `[solve]` | `scale_low`, `scale_high`: image width range in degrees for plate solving, used only for images that do not record their focal length and pixel size (default: 3 to 50) |
 
@@ -294,13 +294,14 @@ Aligns and stacks the FITS files in a directory into
 `--no-normalize`
 : Do not equalize the sky background between frames.
 
-`--min-coverage FRACTION`
-: Crop to the area covered by this fraction of frames; 0 keeps the full
-  field (default: 0).
+`--min-coverage PERCENT`
+: Crop to the area covered by this percentage of the frames; 0 keeps the full
+  field (default: 0, or `min_coverage` in `[stack]`).
 
-`--deband AMOUNT`
-: Remove horizontal banding, from 0 to 1, where 0 turns it off (default: 1,
-  or `deband` in `[stack]`).
+`--deband PERCENT`
+: Percentage of the measured horizontal banding to remove, where 0 turns it
+  off (default: 100, or `deband` in `[stack]`). The stack's header records it,
+  and the crop, as fractions (`DEBAND`, `MINCOV`).
 
 `--rgb`
 : Keep color; output files get an `-rgb` prefix.
@@ -440,7 +441,8 @@ are left out. The stack is saved in the series directory as
 series.
 
 Below it, Stack makes the full stack of a light series, like `stack`, with
-darks and flats, debanding, and color if chosen. RAW files without a FITS
+darks and flats, debanding, an edge crop to what a share of the frames covers
+like `--min-coverage`, and color if chosen. RAW files without a FITS
 frame, as `capture` leaves them, are converted first. It runs while the camera
 keeps working, and its series and settings cannot be changed until it ends.
 The chosen light series shows its stack, if it has one.
