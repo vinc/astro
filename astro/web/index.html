@@ -328,8 +328,8 @@
         <label>Lights <select id="stack-lights"></select></label>
         <label>Darks <select id="stack-darks"></select></label>
         <label>Flats <select id="stack-flats"></select></label>
-        <label>Deband <input id="stack-deband" type="number" min="0" max="1" step="0.1"></label>
-        <label title="Keep only what this share of the frames covers; 0 keeps the full field">Crop <input id="stack-crop" type="number" min="0" max="1" step="0.1"></label>
+        <label title="Share of the measured row banding to remove">Deband (%) <input id="stack-deband" type="number" min="0" max="100" step="10"></label>
+        <label title="Keep only what this share of the frames covers; 0 keeps the full field">Crop (%) <input id="stack-crop" type="number" min="0" max="100" step="10"></label>
         <label class="check"><input type="checkbox" id="stack-rgb"> Color</label>
         <button class="action primary" id="stack-start">Stack</button>
       </fieldset>
@@ -925,8 +925,8 @@ function calibrationText(calibration) {
     if (typeof value === "number") return `${value} ${kind} frame${value === 1 ? "" : "s"}`;
     return `${kind[0].toUpperCase()}${kind.slice(1)}s from ${value}`;
   };
-  const parts = [part("dark"), part("flat"), calibration.deband ? `Deband ${calibration.deband}` : "No debanding"];
-  if (calibration.crop) parts.push(`Crop ${calibration.crop}`);
+  const parts = [part("dark"), part("flat"), calibration.deband ? `Deband ${calibration.deband}%` : "No debanding"];
+  if (calibration.crop) parts.push(`Crop ${calibration.crop}%`);
   return parts.join(" · ");
 }
 
@@ -1392,8 +1392,8 @@ const handlers = {
     const parts = [];
     if (event.darks !== "none") parts.push(`darks from ${event.darks}`);
     if (event.flats !== "none") parts.push(`flats from ${event.flats}`);
-    if (event.deband) parts.push(`deband ${event.deband}`);
-    if (event.min_coverage) parts.push(`crop ${event.min_coverage}`);
+    if (event.deband) parts.push(`deband ${event.deband}%`);
+    if (event.min_coverage) parts.push(`crop ${event.min_coverage}%`);
     let title = `${event.directory}${parts.length ? ` with ${parts.join(" and ")}` : ""}, saved as ${event.file}`;
     if (event.unmatched.length) {
       title += `; no ${event.unmatched.map((kind) => `${kind}s`).join(" or ")} in the library suit it`;

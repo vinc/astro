@@ -19,12 +19,12 @@ from astro.lib.config import command_settings
 from astro.lib.color import BAYER_PATTERNS, bin_rgb, color_metadata, luminance, rgb_display_header, render_rgb, saturation_flags
 
 DEBAND_WINDOW = 65
-# Settings of the [stack] table in config.toml; full debanding suits both the EOS 20D and 600D
-DEFAULTS = {"deband": "1", "min_coverage": "0"}
+# Settings of the [stack] table in config.toml, in percent; full debanding suits both the EOS 20D and 600D
+DEFAULTS = {"deband": "100", "min_coverage": "0"}
 
 
 def stack_settings(parser):
-    """Return the [stack] table's settings, checked, as numbers from 0 to 1."""
+    """Return the [stack] table's settings, checked, as percentages from 0 to 100."""
     settings = command_settings(parser, "stack", DEFAULTS)
     values = {}
     for key in DEFAULTS:
@@ -32,8 +32,8 @@ def stack_settings(parser):
             value = float(settings[key])
         except ValueError:
             value = float("nan")
-        if not np.isfinite(value) or not 0 <= value <= 1:
-            parser.error(f"{key} in [stack] must be between 0 and 1")
+        if not np.isfinite(value) or not 0 <= value <= 100:
+            parser.error(f"{key} in [stack] must be a percentage from 0 to 100")
         values[key] = value
     return values
 
@@ -626,8 +626,8 @@ def main():
                         help="Disable additive background normalization")
     parser.add_argument("--sigma", type=float, default=3,
                         help="Clipping threshold for mean stacking (default: 3)")
-    parser.add_argument("--min-coverage", type=float,
-                        help="Crop to this fraction of aligned frames; 0 keeps the full field "
+    parser.add_argument("--min-coverage", type=float, metavar="PERCENT",
+                        help="Crop to the area covered by this percentage of aligned frames; 0 keeps the full field "
                              "(default: 0, or min_coverage in [stack])")
     parser.add_argument("--output-prefix",
                         help="Output basename within the input directory (default: directory name)")
@@ -635,8 +635,9 @@ def main():
                         help="Unstacked dark FITS files; median-combine and subtract before binning")
     parser.add_argument("--flat", nargs="+", type=Path,
                         help="Unstacked flat FITS files; normalize and divide before binning")
-    parser.add_argument("--deband", type=float, metavar="AMOUNT",
-                        help="Horizontal row correction strength, 0 to 1, where 0 disables it (default: 1, or deband in [stack])")
+    parser.add_argument("--deband", type=float, metavar="PERCENT",
+                        help="Percentage of the measured row banding to remove; 0 disables it "
+                             "(default: 100, or deband in [stack])")
     parser.add_argument("--rgb", action="store_true",
                         help="Keep RGB color at the usual 2x2-binned size; save with an -rgb prefix")
     parser.add_argument("--bayer-pattern", choices=BAYER_PATTERNS,
@@ -651,10 +652,9 @@ def main():
         parser.error("--sigma must be finite and positive")
     if args.bayer_pattern is not None and not args.rgb:
         parser.error("--bayer-pattern requires --rgb")
-    if not 0 <= args.min_coverage <= 1:
-        parser.error("--min-coverage must be between 0 and 1")
-    if not np.isfinite(args.deband) or not 0 <= args.deband <= 1:
-        parser.error("--deband must be between 0 and 1")
+    for option, value in (("--min-coverage", args.min_coverage), ("--deband", args.deband)):
+        if not np.isfinite(value) or not 0 <= value <= 100:
+            parser.error(f"{option} must be a percentage from 0 to 100")
     if args.output_prefix is not None and (
         not args.output_prefix or Path(args.output_prefix).name != args.output_prefix
         or args.output_prefix in {".", ".."}
@@ -667,9 +667,10 @@ def main():
         parser.error(f"Not a directory: {directory}")
 
     try:
+        # Given in percent, used and recorded in the stack's header as fractions
         stack_directory(directory, args.method, not args.no_normalize, args.sigma,
-                        args.min_coverage, args.output_prefix, dark_files=args.dark,
-                        deband=args.deband, flat_files=args.flat, rgb=args.rgb,
+                        args.min_coverage / 100, args.output_prefix, dark_files=args.dark,
+                        deband=args.deband / 100, flat_files=args.flat, rgb=args.rgb,
                         bayer_pattern=args.bayer_pattern, realign=args.realign)
     except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc

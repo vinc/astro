@@ -91,7 +91,8 @@ class DebandingTests(unittest.TestCase):
             np.testing.assert_array_equal(fits.getdata(output), 19)
 
     def test_cli_passes_deband_amount(self):
-        with patch.object(sys, "argv", ["stack.py", ".", "--deband", "0.5"]), \
+        # Given in percent, stacked with as a fraction
+        with patch.object(sys, "argv", ["stack.py", ".", "--deband", "50"]), \
                 patch.object(stack, "stack_directory") as run:
             stack.main()
         self.assertEqual(run.call_args.kwargs["deband"], 0.5)
@@ -103,8 +104,8 @@ class DebandingTests(unittest.TestCase):
             config.parent.mkdir()
             for text, argv, expected in [
                 ("", [], 1),
-                ("[stack]\ndeband = 0.6\n", [], 0.6),
-                ("[stack]\ndeband = 0.6\n", ["--deband", "0"], 0),
+                ("[stack]\ndeband = 60\n", [], 0.6),
+                ("[stack]\ndeband = 60\n", ["--deband", "0"], 0),
             ]:
                 config.write_text(text)
                 with self.subTest(text=text, argv=argv), patch.dict(os.environ, {"XDG_CONFIG_HOME": temporary}), \
@@ -115,8 +116,8 @@ class DebandingTests(unittest.TestCase):
             # The crop has its default in the same table
             for text, argv, expected in [
                 ("", [], 0),
-                ("[stack]\nmin_coverage = 0.9\n", [], 0.9),
-                ("[stack]\nmin_coverage = 0.9\n", ["--min-coverage", "0"], 0),
+                ("[stack]\nmin_coverage = 90\n", [], 0.9),
+                ("[stack]\nmin_coverage = 90\n", ["--min-coverage", "0"], 0),
             ]:
                 config.write_text(text)
                 with self.subTest(text=text, argv=argv), patch.dict(os.environ, {"XDG_CONFIG_HOME": temporary}), \
@@ -124,8 +125,8 @@ class DebandingTests(unittest.TestCase):
                         patch.object(stack, "stack_directory") as run:
                     stack.main()
                 self.assertEqual(run.call_args.args[4], expected)
-            for text in ("[stack]\ndeband = 2\n", "[stack]\ndeband = \"lots\"\n", "[stack]\nsigma = 2\n",
-                         "[stack]\nmin_coverage = 1.5\n"):
+            for text in ("[stack]\ndeband = 200\n", "[stack]\ndeband = \"lots\"\n", "[stack]\nsigma = 2\n",
+                         "[stack]\nmin_coverage = 101\n"):
                 config.write_text(text)
                 with self.subTest(text=text), patch.dict(os.environ, {"XDG_CONFIG_HOME": temporary}), \
                         patch.object(sys, "argv", ["stack.py", "."]), patch.object(stack, "stack_directory") as run, \
@@ -361,10 +362,10 @@ class StackOutputTests(unittest.TestCase):
     def test_invalid_cli_options_fail_before_stacking(self):
         for option, value in [
             ("--sigma", "nan"), ("--sigma", "0"),
-            ("--min-coverage", "1.1"), ("--min-coverage", "nan"),
+            ("--min-coverage", "101"), ("--min-coverage", "nan"),
             ("--output-prefix", "../outside"),
             ("--deband", "nan"), ("--deband", "inf"),
-            ("--deband", "-0.1"), ("--deband", "1.1"),
+            ("--deband", "-10"), ("--deband", "110"),
         ]:
             with self.subTest(option=option, value=value), \
                     patch.object(sys, "argv", ["stack.py", ".", option, value]), \
