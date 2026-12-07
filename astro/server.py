@@ -422,8 +422,10 @@ class App:
         self.stack_settings = {"deband": 1.0} if stack_settings is None else stack_settings
         # Captured frames wait here to be converted, measured and stacked, so the camera never waits for them
         self.processing = queue.Queue()
-        # The last frame the camera delivered, whose preview the Capture tab shows
+        # The last frame the camera delivered, whose preview the Capture tab shows, and whether its own stretch does
         self.latest_frame = None
+        self.stretched_frame = None
+        self.preview_lock = threading.Lock()
         # The series with frames still waiting, and those whose frames are left unprocessed once a new job starts
         self.backlog_lock = threading.Lock()
         self.pending = set()
@@ -738,15 +740,19 @@ class App:
         self.capturing = directory.name
         if settings["target"] == "card":
             self.hub.log("The series is downloaded once every frame is taken, and cannot be stopped before")
+        # A series taken onto the card arrives all at once at its end, where only its last frame's preview shows
+        card = settings["target"] == "card"
         try:
-            capture_series(directory, settings, log=self.hub.log, stop=stop,
-                           on_frame=lambda path: self.frame_captured(path, directory, kind))
+            paths = capture_series(directory, settings, log=self.hub.log, stop=stop,
+                                   on_frame=lambda path: self.frame_captured(path, directory, kind, preview=not card))
+            if card and paths:
+                self.show_embedded_preview(paths[-1])
         finally:
             self.capturing = None
             # Once its frames are processed, the series' stack and master are saved and it is described in the library
             self.processing.put((directory,))
 
-    def frame_captured(self, path, directory, kind):
+    def frame_captured(self, path, directory, kind, preview=True):
         with self.series_lock:
             rows = self.series["frames"]
             rows.append({"name": path.name, "status": "captured"})
@@ -755,15 +761,31 @@ class App:
         with self.backlog_lock:
             self.pending.add(directory)
         self.publish_series()
-        # The camera's own preview shows at once, beside the capture rather than in its way, whatever the backlog
-        threading.Thread(target=self.publish_embedded_preview, args=(path,), daemon=True).start()
+        if preview:
+            self.show_embedded_preview(path)
         self.processing.put((path, directory, kind, row))
+
+    def show_embedded_preview(self, path):
+        """Show the camera's own preview of a frame at once, beside the capture rather than in its way."""
+        threading.Thread(target=self.publish_embedded_preview, args=(path,), daemon=True).start()
 
     def publish_embedded_preview(self, path):
         preview = embedded_preview(path)
-        # A newer frame may have arrived meanwhile, and its preview is the one to show
-        if preview is not None and path == self.latest_frame:
-            self.hub.publish("frame", name=path.name, image=self.images.put("frame", preview, "image/jpeg"))
+        if preview is not None:
+            self.publish_frame(path, path.name, preview, "image/jpeg")
+
+    def publish_frame(self, path, name, image, content_type):
+        """Show a frame's preview, unless a newer frame has arrived, or the frame's own stretch already shows.
+
+        The camera's preview and the stretched one are made on different threads, in whichever order they finish.
+        """
+        with self.preview_lock:
+            stretched = content_type == "image/png"
+            if path != self.latest_frame or (not stretched and self.stretched_frame == path):
+                return
+            if stretched:
+                self.stretched_frame = path
+            self.hub.publish("frame", name=name, image=self.images.put("frame", image, content_type))
 
     def publish_series(self):
         with self.series_lock:
@@ -859,8 +881,7 @@ class App:
         # The frame's own stretch shows faint stars better than the camera's preview, but only while it is the latest
         if path == self.latest_frame:
             low, high = display_limits(data)
-            image = self.images.put("frame", preview_png(data, low, high))
-            self.hub.publish("frame", name=fits_path.name, image=image)
+            self.publish_frame(path, fits_path.name, preview_png(data, low, high), "image/png")
             step("preview")
         if kind == "light":
             values.update(self.stack_frame(fits_path, directory))

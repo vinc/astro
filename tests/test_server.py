@@ -508,6 +508,29 @@ class CaptureServerTests(ServerCase):
         # Only the latest frame's own stretch replaced the camera's preview
         self.assertEqual([event["name"] for event in shown if event["name"].endswith(".fit")], ["20261127-210000-002.fit"])
 
+    def test_a_preview_never_replaces_a_newer_frame_or_its_own_stretch(self):
+        first, second = Path("frame1.CR2"), Path("frame2.CR2")
+        shown = lambda: self.app.images.get("frame")
+        self.app.latest_frame = first
+        self.app.publish_frame(first, "frame1.fit", b"stretched 1", "image/png")
+        # The camera's preview of the same frame, finishing late, leaves its stretch in place
+        self.app.publish_frame(first, "frame1.CR2", b"camera 1", "image/jpeg")
+        self.assertEqual(shown(), (b"stretched 1", "image/png"))
+        self.app.latest_frame = second
+        self.app.publish_frame(second, "frame2.CR2", b"camera 2", "image/jpeg")
+        # The stretch of the frame before, finishing after it, leaves the newer frame in place
+        self.app.publish_frame(first, "frame1.fit", b"stretched 1 again", "image/png")
+        self.assertEqual(shown(), (b"camera 2", "image/jpeg"))
+        self.app.publish_frame(second, "frame2.fit", b"stretched 2", "image/png")
+        self.assertEqual(shown(), (b"stretched 2", "image/png"))
+
+    def test_a_series_onto_the_card_shows_only_its_last_frame(self):
+        with patch.object(self.app, "show_embedded_preview") as preview:
+            directory = self.run_series(frames=3, target="card")
+        self.assertEqual([call.args[0].name for call in preview.call_args_list], ["20261127-210000-003.CR2"])
+        self.assertEqual(len(self.latest("series")["frames"]), 3)
+        self.assertTrue(directory.is_dir())
+
     def test_starting_a_job_leaves_a_finished_series_unprocessed(self):
         release = threading.Event()
         convert_frame = self.fake_convert
