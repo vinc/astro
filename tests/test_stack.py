@@ -112,7 +112,20 @@ class DebandingTests(unittest.TestCase):
                         patch.object(stack, "stack_directory") as run:
                     stack.main()
                 self.assertEqual(run.call_args.kwargs["deband"], expected)
-            for text in ("[stack]\ndeband = 2\n", "[stack]\ndeband = \"lots\"\n", "[stack]\nsigma = 2\n"):
+            # The crop has its default in the same table
+            for text, argv, expected in [
+                ("", [], 0),
+                ("[stack]\nmin_coverage = 0.9\n", [], 0.9),
+                ("[stack]\nmin_coverage = 0.9\n", ["--min-coverage", "0"], 0),
+            ]:
+                config.write_text(text)
+                with self.subTest(text=text, argv=argv), patch.dict(os.environ, {"XDG_CONFIG_HOME": temporary}), \
+                        patch.object(sys, "argv", ["stack.py", ".", *argv]), \
+                        patch.object(stack, "stack_directory") as run:
+                    stack.main()
+                self.assertEqual(run.call_args.args[4], expected)
+            for text in ("[stack]\ndeband = 2\n", "[stack]\ndeband = \"lots\"\n", "[stack]\nsigma = 2\n",
+                         "[stack]\nmin_coverage = 1.5\n"):
                 config.write_text(text)
                 with self.subTest(text=text), patch.dict(os.environ, {"XDG_CONFIG_HOME": temporary}), \
                         patch.object(sys, "argv", ["stack.py", "."]), patch.object(stack, "stack_directory") as run, \

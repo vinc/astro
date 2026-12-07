@@ -912,21 +912,30 @@ class CalibratedStackTests(ServerCase):
         self.assertEqual((events[-1]["done"], events[-1]["total"]), (1, 1))
         self.assertTrue(all(event["elapsed"] >= 0 for event in events))
 
-    def test_deband_defaults_to_the_stack_table_and_can_be_changed(self):
+    def test_deband_and_crop_default_to_the_stack_table_and_can_be_changed(self):
         _, _, body = self.get("/api/config")
-        self.assertEqual(json.loads(body)["stack"], {"deband": 1.0})
-        self.app.stack_settings = {"deband": 0.5}
+        self.assertEqual(json.loads(body)["stack"], {"deband": 1.0, "min_coverage": 0.0})
+        self.app.stack_settings = {"deband": 0.5, "min_coverage": 0.0}
         self.stack()
         header = fits.getheader(self.root / "20261127-2100-light" / "20261127-2100-light-stack.fit")
         self.assertEqual(header["DEBAND"], 0.5)
         self.stack(deband=0.8)
         self.assertEqual(self.latest("calibrated")["deband"], 0.8)
         self.assertIn("with deband 0.8", self.app.hub.logs[-2]["text"])
-        for value in (1.5, -0.1, "high"):
-            with self.subTest(deband=value):
-                status, result = self.post("/api/stack/start", {"lights": "20261127-2100-light", "deband": value})
-                self.assertEqual(status, 400)
-                self.assertIn("deband", result["error"])
+        # Cropped to what every frame covers, which the drift between frames makes smaller than one of them
+        full = fits.getheader(self.root / "20261127-2100-light" / "20261127-2100-light-stack.fit")
+        self.stack(min_coverage=1)
+        self.assertEqual(self.latest("calibrated")["min_coverage"], 1)
+        self.assertIn("with deband 0.5 and crop 1", self.app.hub.logs[-2]["text"])
+        cropped = fits.getheader(self.root / "20261127-2100-light" / "20261127-2100-light-stack.fit")
+        self.assertEqual(cropped["MINCOV"], 1)
+        self.assertLess(cropped["NAXIS1"] * cropped["NAXIS2"], full["NAXIS1"] * full["NAXIS2"])
+        for key in ("deband", "min_coverage"):
+            for value in (1.5, -0.1, "high"):
+                with self.subTest(key=key, value=value):
+                    status, result = self.post("/api/stack/start", {"lights": "20261127-2100-light", key: value})
+                    self.assertEqual(status, 400)
+                    self.assertIn(key, result["error"])
 
     def test_color_stacks_are_saved_with_an_rgb_prefix(self):
         self.stack(rgb=True)
@@ -1317,18 +1326,18 @@ class LibraryTabTests(ServerCase):
 
     def test_a_stack_tells_what_calibrated_it(self):
         stacked = self.lights / "20261127-2200-light-stack.fit"
-        header = fits.Header({"NDARKS": 2, "NFLATS": 12, "DEBAND": 1.0})
+        header = fits.Header({"NDARKS": 2, "NFLATS": 12, "DEBAND": 1.0, "MINCOV": 0.9})
         header.add_history("Master dark 20261128-0130-dark/dark.fit")
         header.add_history("Master flat 20261127-1830-flat/flat.fit")
         fits.writeto(stacked, np.zeros((4, 4)), header)
         entry = lambda: self.get_json("/api/library/20261127-2200-light")[1]
         self.assertEqual(entry()["calibration"],
-                         {"darks": "20261128-0130-dark", "flats": "20261127-1830-flat", "deband": 1.0})
+                         {"darks": "20261128-0130-dark", "flats": "20261127-1830-flat", "deband": 1.0, "crop": 0.9})
         # Frames given to the stack command are only recorded by their number
         header = fits.Header({"NDARKS": 20, "DEBAND": 0.0})
         header.add_history("Dark dark01.fit")
         fits.writeto(stacked, np.zeros((4, 4)), header, overwrite=True)
-        self.assertEqual(entry()["calibration"], {"darks": 20, "flats": None, "deband": 0.0})
+        self.assertEqual(entry()["calibration"], {"darks": 20, "flats": None, "deband": 0.0, "crop": 0})
         stacked.unlink()
         self.assertIsNone(entry()["calibration"])
 

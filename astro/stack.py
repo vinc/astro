@@ -20,19 +20,22 @@ from astro.lib.color import BAYER_PATTERNS, bin_rgb, color_metadata, luminance, 
 
 DEBAND_WINDOW = 65
 # Settings of the [stack] table in config.toml; full debanding suits both the EOS 20D and 600D
-DEFAULTS = {"deband": "1"}
+DEFAULTS = {"deband": "1", "min_coverage": "0"}
 
 
 def stack_settings(parser):
-    """Return the [stack] table's settings, checked, with deband as a number."""
+    """Return the [stack] table's settings, checked, as numbers from 0 to 1."""
     settings = command_settings(parser, "stack", DEFAULTS)
-    try:
-        deband = float(settings["deband"])
-    except ValueError:
-        deband = float("nan")
-    if not np.isfinite(deband) or not 0 <= deband <= 1:
-        parser.error("deband in [stack] must be between 0 and 1")
-    return {"deband": deband}
+    values = {}
+    for key in DEFAULTS:
+        try:
+            value = float(settings[key])
+        except ValueError:
+            value = float("nan")
+        if not np.isfinite(value) or not 0 <= value <= 1:
+            parser.error(f"{key} in [stack] must be between 0 and 1")
+        values[key] = value
+    return values
 
 def read_frame(path):
     data, header = fits.getdata(path, header=True)
@@ -623,8 +626,9 @@ def main():
                         help="Disable additive background normalization")
     parser.add_argument("--sigma", type=float, default=3,
                         help="Clipping threshold for mean stacking (default: 3)")
-    parser.add_argument("--min-coverage", type=float, default=0,
-                        help="Crop to this fraction of aligned frames; 0 keeps the full field (default: 0)")
+    parser.add_argument("--min-coverage", type=float,
+                        help="Crop to this fraction of aligned frames; 0 keeps the full field "
+                             "(default: 0, or min_coverage in [stack])")
     parser.add_argument("--output-prefix",
                         help="Output basename within the input directory (default: directory name)")
     parser.add_argument("--dark", nargs="+", type=Path,
@@ -640,8 +644,9 @@ def main():
     parser.add_argument("--realign", action="store_true",
                         help="Match the stars of every frame, ignoring the alignment saved by the server's live stack")
     args = parser.parse_args()
-    if args.deband is None:
-        args.deband = stack_settings(parser)["deband"]
+    for key in ("deband", "min_coverage"):
+        if getattr(args, key) is None:
+            setattr(args, key, stack_settings(parser)[key])
     if not np.isfinite(args.sigma) or args.sigma <= 0:
         parser.error("--sigma must be finite and positive")
     if args.bayer_pattern is not None and not args.rgb:

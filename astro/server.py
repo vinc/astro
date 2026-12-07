@@ -340,9 +340,9 @@ def preview_file(path):
 
 def stack_calibration(header):
     """Return what calibrated a stack, as its header records it: the series of its master dark and flat, or else
-    how many frames of each, and its debanding."""
+    how many frames of each, its debanding, and the coverage it was cropped to."""
     history = [str(line) for line in header.get("HISTORY", [])]
-    calibration = {"deband": header.get("DEBAND", 0)}
+    calibration = {"deband": header.get("DEBAND", 0), "crop": header.get("MINCOV", 0)}
     for kind, count in (("dark", "NDARKS"), ("flat", "NFLATS")):
         prefix = f"Master {kind} "
         master = next((line[len(prefix):] for line in history if line.startswith(prefix)), None)
@@ -419,7 +419,7 @@ class App:
             for kind in KINDS
         }
         self.root = Path.cwd() if root is None else Path(root)
-        self.stack_settings = {"deband": 1.0} if stack_settings is None else stack_settings
+        self.stack_settings = {"deband": 1.0, "min_coverage": 0.0} if stack_settings is None else stack_settings
         # Captured frames wait here to be converted, measured and stacked, so the camera never waits for them
         self.processing = queue.Queue()
         # The last frame the camera delivered, whose preview the Capture tab shows, and whether its own stretch does
@@ -971,10 +971,11 @@ class App:
             if name not in CALIBRATION_CHOICES:
                 self.check_series(name, kind)
         rgb = bool(body.get("rgb", False))
-        deband = number(body, "deband", self.stack_settings["deband"], minimum=0)
-        if deband > 1:
-            raise RequestError("deband must be from 0 to 1")
-        options = {"rgb": rgb, "deband": deband}
+        options = {"rgb": rgb}
+        for key in ("deband", "min_coverage"):
+            options[key] = number(body, key, self.stack_settings[key], minimum=0)
+            if options[key] > 1:
+                raise RequestError(f"{key} must be from 0 to 1")
         self.stacking.start("stacking", lambda stop: self.calibrated_stack(lights, darks, flats, options))
         return {"ok": True}
 
@@ -1103,6 +1104,7 @@ class App:
             None if chosen["dark"] == "none" else f"darks from {chosen['dark']}",
             None if chosen["flat"] == "none" else f"flats from {chosen['flat']}",
             f"deband {options['deband']:g}" if options["deband"] else None,
+            f"crop {options['min_coverage']:g}" if options["min_coverage"] else None,
         ) if text]
         self.hub.log(f"Stacking {lights}" + (f" with {' and '.join(calibration)}" if calibration else ""))
         masters = {kind: None if name == "none" else self.calibration_master(name, kind, progress)
@@ -1115,7 +1117,7 @@ class App:
         self.hub.log(f"Saved {prefix}-stack.fit and .png in {lights}")
         self.hub.publish("calibrated", directory=lights, file=f"{prefix}-stack.fit", image=image,
                          darks=chosen["dark"], flats=chosen["flat"], rgb=options["rgb"], deband=options["deband"],
-                         unmatched=unmatched)
+                         min_coverage=options["min_coverage"], unmatched=unmatched)
 
     # Library
 
