@@ -372,6 +372,11 @@ def combine_frames(images, method="mean", sigma=3, saturation=None, progress=Non
         return result, coverage, accepted, fraction.max(axis=-1)
     return result, coverage, accepted
 
+def coverage_minimum(fraction, frames):
+    """The fewest frames that cover this fraction of them"""
+    # Rounded first, as 0.55 * 100 comes out just above 55
+    return int(np.ceil(round(fraction * frames, 9)))
+
 def coverage_crop(coverage, minimum):
     # Largest rectangle whose pixels all meet the coverage threshold
     heights = np.zeros(coverage.shape[1], dtype=int)
@@ -518,8 +523,7 @@ def stack_directory(directory, method="mean", normalize=True, sigma=3,
         stack, coverage, accepted = combine_frames(aligned, method, sigma, progress=combining)
     rows, columns = slice(0, stack.shape[0]), slice(0, stack.shape[1])
     if min_coverage > 0:
-        minimum = int(np.ceil(min_coverage * len(aligned)))
-        rows, columns = coverage_crop(coverage, minimum)
+        rows, columns = coverage_crop(coverage, coverage_minimum(min_coverage, len(aligned)))
         stack = stack[rows, columns]
         coverage = coverage[rows, columns]
         accepted = accepted[rows, columns]

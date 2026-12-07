@@ -309,6 +309,12 @@ class CombinationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No pixels"):
             stack.coverage_crop(coverage, 11)
 
+    def test_crop_keeps_pixels_covered_by_exactly_the_percentage(self):
+        self.assertEqual(stack.coverage_minimum(0.55, 100), 55)
+        self.assertEqual(stack.coverage_minimum(0.9, 40), 36)
+        self.assertEqual(stack.coverage_minimum(0.9, 41), 37)
+        self.assertEqual(stack.coverage_minimum(1, 6), 6)
+
 class StackOutputTests(unittest.TestCase):
     def test_outputs_crop_maps_metadata_and_repeated_comparisons(self):
         rng = np.random.default_rng(19)

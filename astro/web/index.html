@@ -871,7 +871,9 @@ async function showStackOf(name) {
   const file = entry.stack;
   if (!file) return;
   showCalibrated();
-  $("calibrated-title").textContent = `${name}, saved as ${file.replace(/\.png$/, ".fit")}`;
+  let title = `${name}, saved as ${file.replace(/\.png$/, ".fit")}`;
+  if (entry.calibration) title += ` · ${calibrationText(entry.calibration)}`;
+  $("calibrated-title").textContent = title;
   $("calibrated-view").hidden = false;
   loadImage($("calibrated-view"), libraryImage(name, file));
 }
