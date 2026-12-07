@@ -299,9 +299,10 @@ def normalize_background(image, reference):
     overlap = np.isfinite(image) & np.isfinite(reference)
     if not overlap.any():
         raise ValueError("No finite overlap with the reference frame")
-    # Compare the same sky area, excluding stars and isolated outliers
-    _, background, _ = sigma_clipped_stats(image[overlap], sigma=3, maxiters=5)
-    _, target, _ = sigma_clipped_stats(reference[overlap], sigma=3, maxiters=5)
+    # Compare the same sky area, excluding stars and isolated outliers; a pixel in 16 of it gives the sky level
+    # as well as all of them, in a fraction of the time
+    _, background, _ = sigma_clipped_stats(image[overlap][::16], sigma=3, maxiters=5)
+    _, target, _ = sigma_clipped_stats(reference[overlap][::16], sigma=3, maxiters=5)
     offset = float(target - background)
     return image + offset, offset
 

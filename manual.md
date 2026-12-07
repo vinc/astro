@@ -413,10 +413,18 @@ Repeat, it keeps capturing so you can follow the camera as you move it. It
 needs the observer position.
 
 The Capture tab captures a series of light, dark or flat frames like
-`capture`, into the same directories. Each frame is converted to FITS as it
-arrives, and listed with its HFR, star count and sky level. Stop ends the
-series once the current frame is saved; a series taken onto the card cannot
-be stopped.
+`capture`, into the same directories. Each frame shows the camera's own preview
+as soon as it is downloaded. It is then converted to FITS, listed with its HFR,
+star count and sky level, and shown with a stretch that brings out faint stars
+while it is still the latest frame; the terminal shows how long each step took.
+Stop ends the series once the current frame is saved; a series taken onto the
+card cannot be stopped.
+
+When the computer is slower than the camera, frames wait their turn. Starting a
+capture, centering or focusing after a series has ended leaves its waiting
+frames unprocessed, so the new job does not wait behind them: the series keeps
+its live stack as far as it got, its RAW files are converted when it is
+stacked, and a dark or flat series makes its master when first used.
 
 In the Focus, Center and Capture tabs, the ISO, aperture and shutter speed
 are chosen from the camera's own list, read again when the Capture tab opens,
