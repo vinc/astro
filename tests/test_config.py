@@ -223,6 +223,20 @@ class ConfigCommandTests(unittest.TestCase):
                 self.assertIn(message, err)
         self.assertEqual(self.path.read_text(), "[solve]\nscale_low = 3\n")
 
+    def test_a_failed_write_leaves_the_file_as_it_was(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text("latitude = 51.18\n")
+        write_text = Path.write_text
+
+        def short_write(path, text):
+            # The disk fills up halfway through
+            write_text(path, text[:5])
+            raise OSError(28, "No space left on device")
+
+        with patch.object(Path, "write_text", short_write), self.assertRaises(OSError):
+            self.run_config("--frames", "24")
+        self.assertEqual(self.path.read_text(), "latitude = 51.18\n")
+
     def test_unreadable_file_is_left_alone(self):
         self.path.parent.mkdir(parents=True)
         self.path.write_text("latitude = \n")

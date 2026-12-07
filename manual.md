@@ -72,8 +72,7 @@ astro config [--latitude DEG] [--longitude DEG] [--elevation M] [--timezone ZONE
 ```
 
 Sets the given keys in the configuration file, creating it if needed, and
-prints the file when no option is given. Other lines, comments and layout are
-kept. Values are checked before writing.
+prints the file when no option is given. Values are checked before writing.
 
 `--latitude`, `--longitude`, `--elevation`, `--timezone`
 : Top-level keys.

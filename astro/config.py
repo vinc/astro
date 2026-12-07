@@ -108,7 +108,10 @@ def main():
     except ValueError as error:
         raise SystemExit(f"Could not update {path}: {error}; edit it by hand")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    # Written beside it first, so a write cut short leaves the configuration as it was
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(text)
+    temporary.replace(path)
     print(f"Updated {path}")
 
 
