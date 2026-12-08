@@ -1,10 +1,12 @@
 import argparse
-from collections import OrderedDict, deque
+from collections import deque
 import contextlib
+import hashlib
 from datetime import datetime, timezone
 import io
 import json
 import math
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
@@ -69,8 +71,9 @@ SERIES = re.compile(r"\d{8}-\d{4}-(light|dark|flat)(-\d+)?")
 SERIES_IMAGES = ("-stack.png", "-rgb-stack.png", "-live-stack.png", "-chart.png")
 # The PNG text field where a chart records the image it was drawn from
 CHART_SOURCE = "Astro source"
-# Rendered previews of frames, masters and stacks kept for the Library tab, most recently shown last
-PREVIEWS = 64
+# Rendered previews of the Library and Stack tabs, one folder per image, so they outlast the server
+PREVIEW_CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "astro" / "previews"
+PREVIEW_TYPES = {".jpg": "image/jpeg", ".png": "image/png"}
 # Besides a series name, darks and flats may come from the library, which picks the masters that suit the lights
 CALIBRATION_CHOICES = ("library", "none")
 # What the Visible tab lists unless asked otherwise, as the visible command does
@@ -397,6 +400,11 @@ def embedded_preview(path):
     return output.getvalue()
 
 
+def preview_folder(path):
+    """Return the cache folder of an image's previews, named after its absolute path."""
+    return PREVIEW_CACHE / hashlib.sha1(str(Path(path).resolve()).encode()).hexdigest()
+
+
 def source_stamp(path):
     """Name an image as it is now, by its name and modification time, as a chart records what it was drawn from."""
     return f"{path.name} {path.stat().st_mtime_ns}"
@@ -462,8 +470,6 @@ class App:
         self.stacking = Jobs(self.hub, event="stacking")
         # Plate solving and drawing a chart only use the computer, like stacking
         self.charting = Jobs(self.hub, event="charting")
-        self.previews = OrderedDict()
-        self.previews_lock = threading.Lock()
         self.series_lock = threading.Lock()
         # library.toml is read and written from the capture, stacking and request threads
         self.library_lock = threading.Lock()
@@ -1142,7 +1148,7 @@ class App:
                               min_coverage=options["min_coverage"] / 100)
         prefix = f"{directory.name}-rgb" if options["rgb"] else directory.name
         png = directory / f"{prefix}-stack.png"
-        image = self.images.put("calibrated", *preview_file(png))
+        image = self.images.put("calibrated", *self.preview(png, lambda: preview_file(png))[:2])
         self.hub.log(f"Saved {prefix}-stack.fit and .png in {lights}")
         self.hub.publish("calibrated", directory=lights, file=f"{prefix}-stack.fit", image=image,
                          darks=chosen["dark"], flats=chosen["flat"], rgb=options["rgb"], deband=options["deband"],
@@ -1228,20 +1234,29 @@ class App:
         data, _, _ = read_image(path)
         return (data, *display_limits(data))
 
-    def preview(self, path, render):
+    @staticmethod
+    def preview(path, render):
         """Return a preview rendered as (bytes, content type), and the version of its file, rendering it again only
-        once its file changes."""
-        key = (str(path), path.stat().st_mtime_ns)
-        with self.previews_lock:
-            if key in self.previews:
-                self.previews.move_to_end(key)
-                return (*self.previews[key], str(key[1]))
-        image = render()
-        with self.previews_lock:
-            self.previews[key] = image
-            while len(self.previews) > PREVIEWS:
-                self.previews.popitem(last=False)
-        return (*image, str(key[1]))
+        once its file changes.
+
+        Each version is saved in the image's cache folder as <modification time>.jpg or .png, replacing the older one.
+        """
+        version = str(path.stat().st_mtime_ns)
+        folder = preview_folder(path)
+        for cached in folder.glob(f"{version}.*"):
+            if cached.suffix in PREVIEW_TYPES:
+                return cached.read_bytes(), PREVIEW_TYPES[cached.suffix], version
+        image, content_type = render()
+        folder.mkdir(parents=True, exist_ok=True)
+        # Written whole before taking its name, as another request may render the same image at once
+        with tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False) as output:
+            output.write(image)
+        suffix = next(suffix for suffix, kind in PREVIEW_TYPES.items() if kind == content_type)
+        Path(output.name).replace(folder / f"{version}{suffix}")
+        for old in folder.iterdir():
+            if old.suffix in PREVIEW_TYPES and old.stem != version:
+                old.unlink(missing_ok=True)
+        return image, content_type, version
 
     def edit_series(self, body):
         """Set the camera and optics of a series, and of the other lights and flats of its night with that camera."""
@@ -1291,6 +1306,8 @@ class App:
         for jobs in (self.stacking, self.charting):
             if jobs.running():
                 raise RequestError(f"Wait for the {jobs.running()} to end before deleting a series", 409)
+        for path in (self.root / name).iterdir():
+            shutil.rmtree(preview_folder(path), ignore_errors=True)
         shutil.rmtree(self.root / name)
         with self.library_lock:
             library.remove(self.root, name)

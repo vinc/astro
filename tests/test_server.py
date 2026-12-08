@@ -1247,6 +1247,26 @@ class LibraryTabTests(ServerCase):
                 self.assertEqual(self.post("/api/library/delete", {"series": name})[0], 404)
         self.assertTrue((self.root / "notes").is_dir())
 
+    def test_previews_are_kept_on_disk_until_their_image_changes(self):
+        stack_png = self.lights / "20261127-2200-light-stack.png"
+        path = f"/api/library/20261127-2200-light/{stack_png.name}"
+        _, _, image = self.get(path)
+        folder = server.preview_folder(stack_png)
+        self.assertEqual([cached.name for cached in folder.iterdir()], [f"{stack_png.stat().st_mtime_ns}.jpg"])
+        # A server started again shows the saved preview rather than rendering it
+        with patch.object(server, "preview_file", side_effect=AssertionError("rendered again")):
+            self.assertEqual(self.get(path)[2], image)
+        os.utime(stack_png, ns=(stack_png.stat().st_atime_ns, stack_png.stat().st_mtime_ns + 10**9))
+        self.get(path)
+        self.assertEqual([cached.name for cached in folder.iterdir()], [f"{stack_png.stat().st_mtime_ns}.jpg"])
+
+    def test_a_deleted_series_leaves_no_previews(self):
+        self.get("/api/library/20261128-0130-dark/dark.fit")
+        folder = server.preview_folder(self.darks / "dark.fit")
+        self.assertTrue(folder.is_dir())
+        self.post("/api/library/delete", {"series": "20261128-0130-dark"})
+        self.assertFalse(folder.exists())
+
     def test_a_series_in_use_is_not_deleted(self):
         self.app.capturing = "20261127-2200-light"
         status, result = self.post("/api/library/delete", {"series": "20261127-2200-light"})

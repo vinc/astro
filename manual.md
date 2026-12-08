@@ -532,7 +532,7 @@ Configuration: `[server]`, `[focus]`, `[center]`, `[capture]`, `[stack]`,
 |---|---|
 | `~/.config/astro/config.toml` | Configuration |
 | `~/.local/share/astro` | Indexes and catalogs from `download` |
-| `~/.cache/astro` | Cached forecasts and ephemerides |
+| `~/.cache/astro` | Cached forecasts, ephemerides, and previews of the Library and Stack images |
 | `<image>.new` | Saved plate solution of an image, reused by later commands |
 | `library.toml` | Library of the series in the server's directory |
 | `<directory>/dark.fit`, `<directory>/flat.fit` | Master dark or flat of a series, used by the server's Stack tab |
