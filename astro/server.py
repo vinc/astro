@@ -405,6 +405,24 @@ def preview_folder(path):
     return PREVIEW_CACHE / hashlib.sha1(str(Path(path).resolve()).encode()).hexdigest()
 
 
+def save_preview(folder, version, image, content_type):
+    """Save a preview as the version of its image in its cache folder, removing the older one."""
+    folder.mkdir(parents=True, exist_ok=True)
+    suffix = next(suffix for suffix, kind in PREVIEW_TYPES.items() if kind == content_type)
+    # Written whole before taking its name, as another request may render the same image at once
+    output = tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False)
+    try:
+        with output:
+            output.write(image)
+        Path(output.name).replace(folder / f"{version}{suffix}")
+    except OSError:
+        Path(output.name).unlink(missing_ok=True)
+        raise
+    for old in folder.iterdir():
+        if old.suffix in PREVIEW_TYPES and old.stem != version:
+            old.unlink(missing_ok=True)
+
+
 def source_stamp(path):
     """Name an image as it is now, by its name and modification time, as a chart records what it was drawn from."""
     return f"{path.name} {path.stat().st_mtime_ns}"
@@ -1234,8 +1252,7 @@ class App:
         data, _, _ = read_image(path)
         return (data, *display_limits(data))
 
-    @staticmethod
-    def preview(path, render):
+    def preview(self, path, render):
         """Return a preview rendered as (bytes, content type), and the version of its file, rendering it again only
         once its file changes.
 
@@ -1245,17 +1262,17 @@ class App:
         folder = preview_folder(path)
         for cached in folder.glob(f"{version}.*"):
             if cached.suffix in PREVIEW_TYPES:
-                return cached.read_bytes(), PREVIEW_TYPES[cached.suffix], version
+                try:
+                    return cached.read_bytes(), PREVIEW_TYPES[cached.suffix], version
+                except FileNotFoundError:
+                    # Replaced as it was found, by the preview of a newer version, such as a new stack
+                    return self.preview(path, render)
         image, content_type = render()
-        folder.mkdir(parents=True, exist_ok=True)
-        # Written whole before taking its name, as another request may render the same image at once
-        with tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False) as output:
-            output.write(image)
-        suffix = next(suffix for suffix, kind in PREVIEW_TYPES.items() if kind == content_type)
-        Path(output.name).replace(folder / f"{version}{suffix}")
-        for old in folder.iterdir():
-            if old.suffix in PREVIEW_TYPES and old.stem != version:
-                old.unlink(missing_ok=True)
+        try:
+            save_preview(folder, version, image, content_type)
+        # A full disk only costs rendering the preview again next time
+        except OSError as exc:
+            self.hub.log(f"Could not cache the preview of {path.name}: {error_text(exc)}")
         return image, content_type, version
 
     def edit_series(self, body):

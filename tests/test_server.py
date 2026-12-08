@@ -1260,6 +1260,35 @@ class LibraryTabTests(ServerCase):
         self.get(path)
         self.assertEqual([cached.name for cached in folder.iterdir()], [f"{stack_png.stat().st_mtime_ns}.jpg"])
 
+    def test_a_preview_shows_even_when_it_cannot_be_cached(self):
+        blocked = self.root / "not-a-folder"
+        blocked.write_text("")
+        with patch.object(server, "PREVIEW_CACHE", blocked / "previews"):
+            status, kind, image = self.get("/api/library/20261127-2200-light/20261127-2200-light-stack.png")
+        self.assertEqual((status, kind), (200, "image/jpeg"))
+        self.assertTrue(image.startswith(b"\xff\xd8"))
+        self.assertTrue(any(event["text"].startswith("Could not cache the preview of 20261127-2200-light-stack.png")
+                            for event in self.app.hub.logs))
+
+    def test_a_preview_replaced_as_it_is_read_is_looked_up_again(self):
+        stack_png = self.lights / "20261127-2200-light-stack.png"
+        self.get(f"/api/library/20261127-2200-light/{stack_png.name}")
+        read_bytes = Path.read_bytes
+
+        def restacked(cached):
+            # A new stack is saved, and its preview replaces the one found, just before it is read
+            patcher.stop()
+            os.utime(stack_png, ns=(stack_png.stat().st_atime_ns, stack_png.stat().st_mtime_ns + 10**9))
+            cached.unlink()
+            return read_bytes(cached)
+
+        patcher = patch.object(Path, "read_bytes", autospec=True, side_effect=restacked)
+        patcher.start()
+        self.addCleanup(patch.stopall)
+        image, kind, version = self.app.preview(stack_png, lambda: server.preview_file(stack_png))
+        self.assertEqual((kind, version), ("image/jpeg", str(stack_png.stat().st_mtime_ns)))
+        self.assertEqual(server.preview_folder(stack_png).joinpath(f"{version}.jpg").read_bytes(), image)
+
     def test_a_deleted_series_leaves_no_previews(self):
         self.get("/api/library/20261128-0130-dark/dark.fit")
         folder = server.preview_folder(self.darks / "dark.fit")
