@@ -1,10 +1,12 @@
 import argparse
-from collections import OrderedDict, deque
+from collections import deque
 import contextlib
+import hashlib
 from datetime import datetime, timezone
 import io
 import json
 import math
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
@@ -57,6 +59,10 @@ KEEPALIVE = 15
 TRANSIENT = {"error", "autofocus"}
 # Widest image sent to browsers; larger frames are binned down
 PREVIEW_WIDTH = 1600
+# Quality of the JPEG previews of the Library and Stack tabs, several times smaller than PNG for the same look
+JPEG_QUALITY = 90
+# A Library image's URL names the version of its file, so browsers may keep it for good
+IMMUTABLE = "max-age=31536000, immutable"
 # Seconds between saves of the live stack during a series, as writing a full frame takes a few seconds
 SAVE_INTERVAL = 60
 # Series directories as capture names them, with a number added for a second series in the same minute
@@ -65,8 +71,9 @@ SERIES = re.compile(r"\d{8}-\d{4}-(light|dark|flat)(-\d+)?")
 SERIES_IMAGES = ("-stack.png", "-rgb-stack.png", "-live-stack.png", "-chart.png")
 # The PNG text field where a chart records the image it was drawn from
 CHART_SOURCE = "Astro source"
-# Rendered previews of frames, masters and stacks kept for the Library tab, most recently shown last
-PREVIEWS = 64
+# Rendered previews of the Library and Stack tabs, one folder per image, so they outlast the server
+PREVIEW_CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "astro" / "previews"
+PREVIEW_TYPES = {".jpg": "image/jpeg", ".png": "image/png"}
 # Besides a series name, darks and flats may come from the library, which picks the masters that suit the lights
 CALIBRATION_CHOICES = ("library", "none")
 # What the Visible tab lists unless asked otherwise, as the visible command does
@@ -331,11 +338,32 @@ def preview_png(data, low, high):
     return output.getvalue()
 
 
-def preview_file(path):
-    """Return a saved PNG, gray or color, small enough for a browser."""
+def jpeg(image):
     output = io.BytesIO()
-    mpimage.imsave(output, np.clip(shrink(mpimage.imread(path)), 0, 1), format="png")
+    image.save(output, "JPEG", quality=JPEG_QUALITY)
     return output.getvalue()
+
+
+def preview_jpeg(data, low, high):
+    """Return an image as a gray JPEG between two levels, small enough for a browser."""
+    levels = (np.nan_to_num(shrink(data), nan=low) - low) / (high - low)
+    return jpeg(Image.fromarray((np.clip(levels, 0, 1) * 255).round().astype(np.uint8)))
+
+
+def preview_file(path, lossless=False):
+    """Return a saved PNG, gray or color, small enough for a browser, as (bytes, content type): a JPEG, or a PNG when
+    lossless, as for a chart, whose text and lines JPEG would blur."""
+    # Uncovered stack edges are saved transparent black, so dropping the alpha leaves them black
+    with Image.open(path) as image:
+        image = image.convert("RGB")
+    factor = -(-image.width // PREVIEW_WIDTH)
+    if factor > 1:
+        image = image.reduce(factor)
+    if not lossless:
+        return jpeg(image), "image/jpeg"
+    output = io.BytesIO()
+    image.save(output, "PNG", compress_level=1)
+    return output.getvalue(), "image/png"
 
 
 def stack_calibration(header):
@@ -370,6 +398,29 @@ def embedded_preview(path):
     output = io.BytesIO()
     image.save(output, "JPEG", quality=85)
     return output.getvalue()
+
+
+def preview_folder(path):
+    """Return the cache folder of an image's previews, named after its absolute path."""
+    return PREVIEW_CACHE / hashlib.sha1(str(Path(path).resolve()).encode()).hexdigest()
+
+
+def save_preview(folder, version, image, content_type):
+    """Save a preview as the version of its image in its cache folder, removing the older one."""
+    folder.mkdir(parents=True, exist_ok=True)
+    suffix = next(suffix for suffix, kind in PREVIEW_TYPES.items() if kind == content_type)
+    # Written whole before taking its name, as another request may render the same image at once
+    output = tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False)
+    try:
+        with output:
+            output.write(image)
+        Path(output.name).replace(folder / f"{version}{suffix}")
+    except OSError:
+        Path(output.name).unlink(missing_ok=True)
+        raise
+    for old in folder.iterdir():
+        if old.suffix in PREVIEW_TYPES and old.stem != version:
+            old.unlink(missing_ok=True)
 
 
 def source_stamp(path):
@@ -437,8 +488,6 @@ class App:
         self.stacking = Jobs(self.hub, event="stacking")
         # Plate solving and drawing a chart only use the computer, like stacking
         self.charting = Jobs(self.hub, event="charting")
-        self.previews = OrderedDict()
-        self.previews_lock = threading.Lock()
         self.series_lock = threading.Lock()
         # library.toml is read and written from the capture, stacking and request threads
         self.library_lock = threading.Lock()
@@ -1117,7 +1166,7 @@ class App:
                               min_coverage=options["min_coverage"] / 100)
         prefix = f"{directory.name}-rgb" if options["rgb"] else directory.name
         png = directory / f"{prefix}-stack.png"
-        image = self.images.put("calibrated", preview_file(png))
+        image = self.images.put("calibrated", *self.preview(png, lambda: preview_file(png))[:2])
         self.hub.log(f"Saved {prefix}-stack.fit and .png in {lights}")
         self.hub.publish("calibrated", directory=lights, file=f"{prefix}-stack.fit", image=image,
                          darks=chosen["dark"], flats=chosen["flat"], rgb=options["rgb"], deband=options["deband"],
@@ -1155,11 +1204,16 @@ class App:
         except ValueError as exc:
             raise RequestError(str(exc), 500) from exc
         stacked = self.latest_stack(name)
-        return {**self.series_summary(name, section), "frame_names": [path.name for path in self.frame_files(name)],
+        summary = self.series_summary(name, section)
+        frame_names = [path.name for path in self.frame_files(name)]
+        return {**summary, "frame_names": frame_names,
                 "chart": self.chart_state(name),
                 # The stack the tab shows is the one charted and located in
                 "stack": None if stacked is None else stacked.with_suffix(".png").name,
-                "calibration": None if stacked is None else stack_calibration(fits.getheader(stacked))}
+                "calibration": None if stacked is None else stack_calibration(fits.getheader(stacked)),
+                # Each image's version, which its URL names so browsers keep it until its file changes
+                "versions": {file: str((self.root / name / file).stat().st_mtime_ns)
+                             for file in [*summary["images"], summary["master"], *frame_names] if file}}
 
     def chart_state(self, name):
         """Tell whether a light series' chart is current, missing or older than its image, or None for another kind."""
@@ -1183,13 +1237,14 @@ class App:
         return sorted(raws + frames)
 
     def library_image(self, name, file):
-        """Return a PNG of a series' stack, live stack, chart, master or frame, small enough for a browser."""
+        """Return an image of a series' stack, live stack, chart, master or frame, small enough for a browser, as
+        (bytes, content type, version of its file)."""
         entry = self.library_entry(name)
         path = self.root / name / file
         if file in entry["images"]:
-            return self.preview(path, lambda: preview_file(path))
+            return self.preview(path, lambda: preview_file(path, lossless=file.endswith("-chart.png")))
         if file == entry["master"] or file in entry["frame_names"]:
-            return self.preview(path, lambda: preview_png(*self.displayed(path)))
+            return self.preview(path, lambda: (preview_jpeg(*self.displayed(path)), "image/jpeg"))
         raise RequestError(f"No image named {file} in {name}", 404)
 
     @staticmethod
@@ -1198,18 +1253,27 @@ class App:
         return (data, *display_limits(data))
 
     def preview(self, path, render):
-        """Return a rendered preview, rendering it again only once its file changes."""
-        key = (str(path), path.stat().st_mtime_ns)
-        with self.previews_lock:
-            if key in self.previews:
-                self.previews.move_to_end(key)
-                return self.previews[key]
-        image = render()
-        with self.previews_lock:
-            self.previews[key] = image
-            while len(self.previews) > PREVIEWS:
-                self.previews.popitem(last=False)
-        return image
+        """Return a preview rendered as (bytes, content type), and the version of its file, rendering it again only
+        once its file changes.
+
+        Each version is saved in the image's cache folder as <modification time>.jpg or .png, replacing the older one.
+        """
+        version = str(path.stat().st_mtime_ns)
+        folder = preview_folder(path)
+        for cached in folder.glob(f"{version}.*"):
+            if cached.suffix in PREVIEW_TYPES:
+                try:
+                    return cached.read_bytes(), PREVIEW_TYPES[cached.suffix], version
+                except FileNotFoundError:
+                    # Replaced as it was found, by the preview of a newer version, such as a new stack
+                    return self.preview(path, render)
+        image, content_type = render()
+        try:
+            save_preview(folder, version, image, content_type)
+        # A full disk only costs rendering the preview again next time
+        except OSError as exc:
+            self.hub.log(f"Could not cache the preview of {path.name}: {error_text(exc)}")
+        return image, content_type, version
 
     def edit_series(self, body):
         """Set the camera and optics of a series, and of the other lights and flats of its night with that camera."""
@@ -1259,6 +1323,8 @@ class App:
         for jobs in (self.stacking, self.charting):
             if jobs.running():
                 raise RequestError(f"Wait for the {jobs.running()} to end before deleting a series", 409)
+        for path in (self.root / name).iterdir():
+            shutil.rmtree(preview_folder(path), ignore_errors=True)
         shutil.rmtree(self.root / name)
         with self.library_lock:
             library.remove(self.root, name)
@@ -1508,12 +1574,12 @@ class Handler(BaseHTTPRequestHandler):
         # Requests are frequent and routine; errors are reported through the event log instead
         pass
 
-    def send(self, status, body, content_type, cache=False):
+    def send(self, status, body, content_type, cache_control="no-store"):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        if not cache:
-            self.send_header("Cache-Control", "no-store")
+        if cache_control is not None:
+            self.send_header("Cache-Control", cache_control)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1538,7 +1604,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/directories":
             self.send_json(200, self.app.directories())
         elif path.startswith("/api/library"):
-            self.send_library(path)
+            self.send_library(path, url.query)
         elif path == "/api/events":
             self.stream_events()
         elif path.startswith("/api/image/"):
@@ -1547,7 +1613,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(404, {"error": "No image yet"})
             else:
                 # Each version has its own URL, so browsers may keep it
-                self.send(200, *image, cache=True)
+                self.send(200, *image, cache_control=None)
         else:
             self.send_json(404, {"error": "Not found"})
 
@@ -1582,7 +1648,7 @@ class Handler(BaseHTTPRequestHandler):
         except RequestError as exc:
             self.send_json(exc.status, {"error": str(exc)})
 
-    def send_library(self, path):
+    def send_library(self, path, query=""):
         """Answer /api/library with every series, /api/library/<series> with one, and /api/library/<series>/<file>
         with an image of it."""
         parts = [unquote(part) for part in path.removeprefix("/api/library").split("/") if part]
@@ -1592,7 +1658,10 @@ class Handler(BaseHTTPRequestHandler):
             elif len(parts) == 1:
                 self.send_json(200, self.app.library_entry(parts[0]))
             elif len(parts) == 2:
-                self.send(200, self.app.library_image(*parts), "image/png")
+                image, content_type, version = self.app.library_image(*parts)
+                # Kept only under the URL of the file's current version, so a page showing an older one asks again
+                current = parse_qs(query).get("v") == [version]
+                self.send(200, image, content_type, IMMUTABLE if current else "no-store")
             else:
                 raise RequestError("Not found", 404)
         except RequestError as exc:

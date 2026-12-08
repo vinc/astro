@@ -761,7 +761,7 @@ class CalibratedStackTests(ServerCase):
         header = fits.getheader(self.root / "20261127-2100-light" / event["file"])
         self.assertTrue(header["DARKCOR"] and header["FLATCOR"])
         _, _, image = self.get(event["image"])
-        self.assertTrue(image.startswith(b"\x89PNG"))
+        self.assertTrue(image.startswith(b"\xff\xd8"))
         self.assertIsNone(self.latest("stacking")["name"])
         # Each series kept its master, which the library then picks for the same lights
         self.assertTrue((self.root / "20261127-2130-dark" / "dark.fit").is_file())
@@ -943,7 +943,7 @@ class CalibratedStackTests(ServerCase):
         event = self.latest("calibrated")
         self.assertEqual((event["file"], event["rgb"]), ("20261127-2100-light-rgb-stack.fit", True))
         _, _, image = self.get(event["image"])
-        self.assertTrue(image.startswith(b"\x89PNG"))
+        self.assertTrue(image.startswith(b"\xff\xd8"))
 
     def test_without_a_suitable_master_the_library_stacks_without_one(self):
         self.stack()
@@ -1173,8 +1173,16 @@ class LibraryTabTests(ServerCase):
                      "/api/library/20261127-2200-light/frame1.fit", "/api/library/20261128-0130-dark/dark.fit"):
             with self.subTest(path=path):
                 status, kind, image = self.get(path)
-                self.assertEqual((status, kind), (200, "image/png"))
-                self.assertTrue(image.startswith(b"\x89PNG"))
+                self.assertEqual((status, kind), (200, "image/jpeg"))
+                self.assertTrue(image.startswith(b"\xff\xd8"))
+
+    def test_an_image_is_cached_only_under_its_current_version(self):
+        name, file = "20261127-2200-light", "20261127-2200-light-stack.png"
+        version = self.get_json(f"/api/library/{name}")[1]["versions"][file]
+        for query, cache in ((f"?v={version}", "max-age=31536000, immutable"), ("?v=1", "no-store"), ("", "no-store")):
+            with self.subTest(query=query):
+                with urlopen(f"{self.base}/api/library/{name}/{file}{query}", timeout=10) as response:
+                    self.assertEqual(response.headers.get("Cache-Control"), cache)
 
     def test_only_series_and_their_images_are_served(self):
         for path in ("/api/library/notes", "/api/library/..%2Fetc", "/api/library/20261127-2300-light",
@@ -1238,6 +1246,55 @@ class LibraryTabTests(ServerCase):
             with self.subTest(name=name):
                 self.assertEqual(self.post("/api/library/delete", {"series": name})[0], 404)
         self.assertTrue((self.root / "notes").is_dir())
+
+    def test_previews_are_kept_on_disk_until_their_image_changes(self):
+        stack_png = self.lights / "20261127-2200-light-stack.png"
+        path = f"/api/library/20261127-2200-light/{stack_png.name}"
+        _, _, image = self.get(path)
+        folder = server.preview_folder(stack_png)
+        self.assertEqual([cached.name for cached in folder.iterdir()], [f"{stack_png.stat().st_mtime_ns}.jpg"])
+        # A server started again shows the saved preview rather than rendering it
+        with patch.object(server, "preview_file", side_effect=AssertionError("rendered again")):
+            self.assertEqual(self.get(path)[2], image)
+        os.utime(stack_png, ns=(stack_png.stat().st_atime_ns, stack_png.stat().st_mtime_ns + 10**9))
+        self.get(path)
+        self.assertEqual([cached.name for cached in folder.iterdir()], [f"{stack_png.stat().st_mtime_ns}.jpg"])
+
+    def test_a_preview_shows_even_when_it_cannot_be_cached(self):
+        blocked = self.root / "not-a-folder"
+        blocked.write_text("")
+        with patch.object(server, "PREVIEW_CACHE", blocked / "previews"):
+            status, kind, image = self.get("/api/library/20261127-2200-light/20261127-2200-light-stack.png")
+        self.assertEqual((status, kind), (200, "image/jpeg"))
+        self.assertTrue(image.startswith(b"\xff\xd8"))
+        self.assertTrue(any(event["text"].startswith("Could not cache the preview of 20261127-2200-light-stack.png")
+                            for event in self.app.hub.logs))
+
+    def test_a_preview_replaced_as_it_is_read_is_looked_up_again(self):
+        stack_png = self.lights / "20261127-2200-light-stack.png"
+        self.get(f"/api/library/20261127-2200-light/{stack_png.name}")
+        read_bytes = Path.read_bytes
+
+        def restacked(cached):
+            # A new stack is saved, and its preview replaces the one found, just before it is read
+            patcher.stop()
+            os.utime(stack_png, ns=(stack_png.stat().st_atime_ns, stack_png.stat().st_mtime_ns + 10**9))
+            cached.unlink()
+            return read_bytes(cached)
+
+        patcher = patch.object(Path, "read_bytes", autospec=True, side_effect=restacked)
+        patcher.start()
+        self.addCleanup(patch.stopall)
+        image, kind, version = self.app.preview(stack_png, lambda: server.preview_file(stack_png))
+        self.assertEqual((kind, version), ("image/jpeg", str(stack_png.stat().st_mtime_ns)))
+        self.assertEqual(server.preview_folder(stack_png).joinpath(f"{version}.jpg").read_bytes(), image)
+
+    def test_a_deleted_series_leaves_no_previews(self):
+        self.get("/api/library/20261128-0130-dark/dark.fit")
+        folder = server.preview_folder(self.darks / "dark.fit")
+        self.assertTrue(folder.is_dir())
+        self.post("/api/library/delete", {"series": "20261128-0130-dark"})
+        self.assertFalse(folder.exists())
 
     def test_a_series_in_use_is_not_deleted(self):
         self.app.capturing = "20261127-2200-light"
