@@ -875,7 +875,7 @@ async function showStackOf(name) {
   if (entry.calibration) title += ` · ${calibrationText(entry.calibration)}`;
   $("calibrated-title").textContent = title;
   $("calibrated-view").hidden = false;
-  loadImage($("calibrated-view"), libraryImage(name, file));
+  loadImage($("calibrated-view"), libraryImage(entry, file));
 }
 
 function setupStack() {
@@ -1008,9 +1008,9 @@ function renderLibrary() {
   $("library-rows").replaceChildren(...rows);
 }
 
-function libraryImage(name, file) {
-  // The same file is drawn again after a new stack or chart, so each showing asks for it afresh
-  return `/api/library/${encodeURIComponent(name)}/${encodeURIComponent(file)}?t=${Date.now()}`;
+function libraryImage(entry, file) {
+  // Named by the version of its file, so the browser keeps it until a new stack or chart replaces it
+  return `/api/library/${encodeURIComponent(entry.name)}/${encodeURIComponent(file)}?v=${entry.versions[file]}`;
 }
 
 async function showSeries(name) {
@@ -1046,14 +1046,14 @@ async function showSeries(name) {
     [entry.stack, "Stack"], [`${name}-live-stack.png`, "Live stack"], [entry.master, `Master ${entry.kind}`],
   ].find(([file]) => file && (entry.images.includes(file) || file === entry.master));
   const light = entry.kind === "light";
-  stackUrl = result ? libraryImage(name, result[0]) : null;
+  stackUrl = result ? libraryImage(entry, result[0]) : null;
   // A light series keeps the place of its stack, where Locate shows what it finds
   $("library-result-heading").hidden = $("library-result").hidden = !result && !light;
   $("library-result-heading").textContent = result ? result[1] : "Stack";
   $("library-calibration").textContent = !light || !result ? ""
     : entry.calibration && result[0] === entry.stack ? calibrationText(entry.calibration) : "Not calibrated";
   $("library-chart-section").hidden = $("library-locate").hidden = !light;
-  if (light) showChart(name, entry.chart, changed);
+  if (light) showChart(entry, changed);
   // Once a target is located, its image stays until it is located again or cleared
   if (changed || !located) showStack();
   const rows = entry.frame_names.map((frame, index) => {
@@ -1063,7 +1063,7 @@ async function showSeries(name) {
     tr.onclick = () => {
       frameShown = frame;
       $("library-frames").querySelectorAll("tr").forEach((row) => row.classList.toggle("selected", row === tr));
-      loadImage($("frame-preview"), libraryImage(name, frame));
+      loadImage($("frame-preview"), libraryImage(entry, frame));
     };
     return tr;
   });
@@ -1111,11 +1111,12 @@ function showStack() {
   else message($("library-result"), "No stack yet.");
 }
 
-function showChart(name, state, changed) {
+function showChart(entry, changed) {
+  const name = entry.name, state = entry.chart;
   chartCurrent = state === "current";
   if (changed) $("locate-result").textContent = "";
   if (state === null) message($("library-chart"), "No frames to chart yet.");
-  else if (chartCurrent) loadImage($("library-chart"), libraryImage(name, `${name}-chart.png`));
+  else if (chartCurrent) loadImage($("library-chart"), libraryImage(entry, `${name}-chart.png`));
   else if (chartFailed.has(name)) message($("library-chart"), `Could not chart ${name}: ${chartFailed.get(name)}`);
   else if (chartBusy) waiting($("library-chart"), chartFor === name ? "Plate-solving and drawing the chart…" : "Waiting for another chart…");
   else {

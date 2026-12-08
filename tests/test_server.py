@@ -761,7 +761,7 @@ class CalibratedStackTests(ServerCase):
         header = fits.getheader(self.root / "20261127-2100-light" / event["file"])
         self.assertTrue(header["DARKCOR"] and header["FLATCOR"])
         _, _, image = self.get(event["image"])
-        self.assertTrue(image.startswith(b"\x89PNG"))
+        self.assertTrue(image.startswith(b"\xff\xd8"))
         self.assertIsNone(self.latest("stacking")["name"])
         # Each series kept its master, which the library then picks for the same lights
         self.assertTrue((self.root / "20261127-2130-dark" / "dark.fit").is_file())
@@ -943,7 +943,7 @@ class CalibratedStackTests(ServerCase):
         event = self.latest("calibrated")
         self.assertEqual((event["file"], event["rgb"]), ("20261127-2100-light-rgb-stack.fit", True))
         _, _, image = self.get(event["image"])
-        self.assertTrue(image.startswith(b"\x89PNG"))
+        self.assertTrue(image.startswith(b"\xff\xd8"))
 
     def test_without_a_suitable_master_the_library_stacks_without_one(self):
         self.stack()
@@ -1173,8 +1173,16 @@ class LibraryTabTests(ServerCase):
                      "/api/library/20261127-2200-light/frame1.fit", "/api/library/20261128-0130-dark/dark.fit"):
             with self.subTest(path=path):
                 status, kind, image = self.get(path)
-                self.assertEqual((status, kind), (200, "image/png"))
-                self.assertTrue(image.startswith(b"\x89PNG"))
+                self.assertEqual((status, kind), (200, "image/jpeg"))
+                self.assertTrue(image.startswith(b"\xff\xd8"))
+
+    def test_an_image_is_cached_only_under_its_current_version(self):
+        name, file = "20261127-2200-light", "20261127-2200-light-stack.png"
+        version = self.get_json(f"/api/library/{name}")[1]["versions"][file]
+        for query, cache in ((f"?v={version}", "max-age=31536000, immutable"), ("?v=1", "no-store"), ("", "no-store")):
+            with self.subTest(query=query):
+                with urlopen(f"{self.base}/api/library/{name}/{file}{query}", timeout=10) as response:
+                    self.assertEqual(response.headers.get("Cache-Control"), cache)
 
     def test_only_series_and_their_images_are_served(self):
         for path in ("/api/library/notes", "/api/library/..%2Fetc", "/api/library/20261127-2300-light",
