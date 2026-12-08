@@ -403,8 +403,10 @@ Both tabs take a time in the same words as the commands, such as
 `tomorrow night` or `23:00`, and need the observer position.
 
 The Focus tab measures the HFR of stars over and over, from live view or
-from RAW captures, like `focus` and `focus --live`. The Near and Far buttons
-move the lens by one step of each size between frames, and Autofocus scans
+from RAW captures, like `focus` and `focus --live`. Live view stays on while
+it measures, each time on the latest frame the camera streams. The Near and
+Far buttons move the lens by one step of each size between frames, pausing
+live view for the move, and Autofocus scans
 the focus like `focus --auto`. Live view, the lens buttons, and Autofocus
 need a camera with live view.
 

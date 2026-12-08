@@ -1,7 +1,10 @@
+from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+import signal
 import subprocess
+import threading
 
 import exifread
 import matplotlib.image
@@ -11,7 +14,7 @@ import rawpy
 from astropy.io import fits
 from astropy.visualization import ZScaleInterval
 
-from astro.lib.gphoto import custom_function, drive_options, get_config, run_gphoto2, set_custom_function
+from astro.lib.gphoto import ENGLISH, custom_function, drive_options, get_config, run_gphoto2, set_custom_function
 
 @dataclass(frozen=True)
 class Camera:
@@ -113,6 +116,84 @@ def live_preview(directory, zoom=None, drive=0, step=2, iso=None):
     if len(files) != 1:
         raise RuntimeError("Expected one downloaded live-view frame")
     return files[0]
+
+class LiveView:
+    """Keep the camera in live view, streaming its frames from one gphoto2 process until closed.
+
+    A gphoto2 run that grabs one frame enters live view and leaves it as it exits, flipping the mirror for each
+    frame; this one keeps it up. No other gphoto2 run reaches the camera meanwhile, so hold camera_lock while open.
+    """
+
+    def __init__(self, zoom=None, iso=None):
+        # Quiet, as Ctrl-C would otherwise print its notice among the frames on stdout
+        command = ["gphoto2", "--quiet", "--set-config", "viewfinder=1"]
+        if iso is not None:
+            command += ["--set-config", f"iso={iso}"]
+        if zoom is not None:
+            command += ["--set-config", f"eoszoom={zoom}"]
+        command += ["--capture-movie", "--stdout"]
+        try:
+            self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENGLISH)
+        except FileNotFoundError:
+            raise SystemExit("gphoto2 not found")
+        self.condition = threading.Condition()
+        self.latest = None
+        self.count = 0
+        self.ended = False
+        self.messages = deque(maxlen=20)
+        self.threads = [threading.Thread(target=target, daemon=True)
+                        for target in (self._read_frames, self._read_messages)]
+        for thread in self.threads:
+            thread.start()
+
+    def _read_frames(self):
+        """Split the stream, JPEG images one after another, into frames."""
+        buffer = b""
+        while chunk := self.process.stdout.read1(1 << 16):
+            buffer += chunk
+            while (start := buffer.find(b"\xff\xd8")) >= 0 and (end := buffer.find(b"\xff\xd9", start + 2)) >= 0:
+                with self.condition:
+                    self.latest = buffer[start:end + 2]
+                    self.count += 1
+                    self.condition.notify_all()
+                buffer = buffer[end + 2:]
+        with self.condition:
+            self.ended = True
+            self.condition.notify_all()
+
+    def _read_messages(self):
+        for line in self.process.stderr:
+            self.messages.append(line.decode(errors="replace").strip(" *\n"))
+
+    def frame(self, after=0, timeout=10):
+        """Wait for a frame newer than the one numbered after, and return (number, JPEG data), or None if none comes
+        before the stream ends or the timeout."""
+        with self.condition:
+            self.condition.wait_for(lambda: self.count > after or self.ended, timeout)
+            return (self.count, self.latest) if self.count > after else None
+
+    def error(self):
+        """Return gphoto2's last message, as why the stream ended."""
+        messages = [message for message in self.messages if message]
+        return messages[-1] if messages else "Live view stopped"
+
+    def close(self):
+        if self.process.poll() is None:
+            # Like Ctrl-C, which ends the stream and live view as gphoto2 exits; a second one would cut that short
+            self.process.send_signal(signal.SIGINT)
+            try:
+                self.process.wait(10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        for thread in self.threads:
+            thread.join(5)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 def move_focus(steps, step=2):
     """Move the focus by a signed number of steps without taking a picture."""

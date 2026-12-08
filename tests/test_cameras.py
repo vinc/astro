@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -212,6 +213,36 @@ class CaptureTests(unittest.TestCase):
             self.assertFalse(any(arg.startswith("iso=") for arg in run.call_args.args[0]))
 
 
+class LiveViewTests(unittest.TestCase):
+    def test_the_stream_is_split_into_frames_and_its_error_kept(self):
+        from PIL import Image
+
+        def jpeg(value):
+            output = io.BytesIO()
+            Image.new("L", (8, 8), value).save(output, "JPEG")
+            return output.getvalue()
+
+        class Ended:
+            stdout = io.BytesIO(b"noise" + jpeg(10) + jpeg(200) + b"\xff\xd8 cut short")
+            stderr = io.BytesIO(b"*** Error ***\nMovie capture error... Exiting.\n")
+
+            def poll(self):
+                return 1
+
+        with patch.object(camera.subprocess, "Popen", return_value=Ended()) as popen:
+            with camera.LiveView(zoom=5, iso="1600") as view:
+                number, data = view.frame()
+                self.assertEqual(number, 2)
+                self.assertEqual(data, jpeg(200))
+                # The stream has ended without a newer frame
+                self.assertIsNone(view.frame(number))
+                self.assertEqual(view.error(), "Movie capture error... Exiting.")
+        self.assertEqual(popen.call_args.args[0], [
+            "gphoto2", "--quiet", "--set-config", "viewfinder=1", "--set-config", "iso=1600",
+            "--set-config", "eoszoom=5", "--capture-movie", "--stdout",
+        ])
+
+
 class FakeCamera:
     """Stand in for gphoto2: track the lens position and save live-view frames blurred by defocus."""
 
@@ -259,6 +290,58 @@ class FakeCamera:
             import matplotlib.image
             matplotlib.image.imsave(Path(cwd) / f"thumb_{name}", self.frame(), cmap="gray", vmin=0, vmax=255)
         return subprocess.CompletedProcess(command, 0, output, "")
+
+    def popen(self, command, **kwargs):
+        """Start gphoto2 as a process: a live-view stream, or anything else for real."""
+        if command[0] != "gphoto2":
+            return REAL_POPEN(command, **kwargs)
+        self.commands.append(command)
+        return FakeStream(self)
+
+
+# Saved before tests replace it, for the processes that are not gphoto2
+REAL_POPEN = subprocess.Popen
+
+
+class FakeStream:
+    """Stand in for gphoto2 --capture-movie --stdout: JPEG frames from a fake camera until interrupted."""
+
+    def __init__(self, camera):
+        self.camera = camera
+        self.stopped = threading.Event()
+        read, self.write = os.pipe()
+        self.stdout = os.fdopen(read, "rb")
+        self.stderr = io.BytesIO(b"Capturing preview frames as movie to 'stdout'. Press Ctrl-C to abort.\n")
+        self.signals = []
+        self.thread = threading.Thread(target=self.stream, daemon=True)
+        self.thread.start()
+
+    def stream(self):
+        from PIL import Image
+        with os.fdopen(self.write, "wb") as output:
+            while not self.stopped.is_set():
+                frame = io.BytesIO()
+                Image.fromarray(self.camera.frame()).save(frame, "JPEG", quality=95)
+                try:
+                    output.write(frame.getvalue())
+                    output.flush()
+                except BrokenPipeError:
+                    return
+                self.stopped.wait(0.02)
+
+    def poll(self):
+        return 0 if self.stopped.is_set() else None
+
+    def send_signal(self, number):
+        self.signals.append(number)
+        self.stopped.set()
+
+    def kill(self):
+        self.stopped.set()
+
+    def wait(self, timeout=None):
+        self.thread.join(timeout)
+        return 0
 
 
 class AutofocusTests(ConfiguredTests):
