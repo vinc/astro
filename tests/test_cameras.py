@@ -6,6 +6,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -212,6 +214,64 @@ class CaptureTests(unittest.TestCase):
             self.assertFalse(any(arg.startswith("iso=") for arg in run.call_args.args[0]))
 
 
+class LiveViewTests(unittest.TestCase):
+    def jpeg(self, value):
+        from PIL import Image
+        output = io.BytesIO()
+        Image.new("L", (8, 8), value).save(output, "JPEG")
+        return output.getvalue()
+
+    def ended(self, stdout, messages, delay=0):
+        """A gphoto2 process that has streamed, then prints its last messages, after a delay as it exits."""
+        class Ended:
+            def __init__(self):
+                self.stdout = io.BytesIO(stdout)
+
+            @property
+            def stderr(self):
+                if delay:
+                    time.sleep(delay)
+                yield from messages.splitlines(keepends=True)
+
+            def poll(self):
+                return 1
+
+        return Ended()
+
+    def test_the_stream_is_split_into_frames(self):
+        stdout = b"noise" + self.jpeg(10) + self.jpeg(200) + b"\xff\xd8 cut short"
+        with patch.object(camera.subprocess, "Popen", return_value=self.ended(stdout, b"")) as popen:
+            with camera.LiveView(zoom=5, iso="1600") as view:
+                number, data = view.frame()
+                self.assertEqual(number, 2)
+                self.assertEqual(data, self.jpeg(200))
+                # The stream has ended without a newer frame
+                self.assertIsNone(view.frame(number))
+                self.assertEqual(view.error(), "Live view stopped")
+        self.assertEqual(popen.call_args.args[0], [
+            "gphoto2", "--quiet", "--set-config", "viewfinder=1", "--set-config", "iso=1600",
+            "--set-config", "eoszoom=5", "--capture-movie", "--stdout",
+        ])
+        # Ctrl-C in the terminal leaves the stream for Astro to end
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+
+    def test_the_error_is_libgphoto2s_rather_than_the_frame_count(self):
+        start = b"Capturing preview frames as movie to 'stdout'. Press Ctrl-C to abort.\n"
+        end = b"ERROR: Movie capture error... Exiting.\nMovie capture finished (42 frames)\n"
+        failure = b"\n*** Error ***              \nAn error occurred in the io-library ('I/O problem')\n"
+        for messages, expected in [
+            (start + failure + end, "An error occurred in the io-library ('I/O problem')"),
+            (start + end, "ERROR: Movie capture error... Exiting."),
+        ]:
+            with self.subTest(expected=expected):
+                # The messages come once the stream has ended
+                process = self.ended(self.jpeg(10), messages, delay=0.3)
+                with patch.object(camera.subprocess, "Popen", return_value=process):
+                    with camera.LiveView() as view:
+                        self.assertIsNone(view.frame(view.frame()[0]))
+                        self.assertEqual(view.error(), expected)
+
+
 class FakeCamera:
     """Stand in for gphoto2: track the lens position and save live-view frames blurred by defocus."""
 
@@ -259,6 +319,58 @@ class FakeCamera:
             import matplotlib.image
             matplotlib.image.imsave(Path(cwd) / f"thumb_{name}", self.frame(), cmap="gray", vmin=0, vmax=255)
         return subprocess.CompletedProcess(command, 0, output, "")
+
+    def popen(self, command, **kwargs):
+        """Start gphoto2 as a process: a live-view stream, or anything else for real."""
+        if command[0] != "gphoto2":
+            return REAL_POPEN(command, **kwargs)
+        self.commands.append(command)
+        return FakeStream(self)
+
+
+# Saved before tests replace it, for the processes that are not gphoto2
+REAL_POPEN = subprocess.Popen
+
+
+class FakeStream:
+    """Stand in for gphoto2 --capture-movie --stdout: JPEG frames from a fake camera until interrupted."""
+
+    def __init__(self, camera):
+        self.camera = camera
+        self.stopped = threading.Event()
+        read, self.write = os.pipe()
+        self.stdout = os.fdopen(read, "rb")
+        self.stderr = io.BytesIO(b"Capturing preview frames as movie to 'stdout'. Press Ctrl-C to abort.\n")
+        self.signals = []
+        self.thread = threading.Thread(target=self.stream, daemon=True)
+        self.thread.start()
+
+    def stream(self):
+        from PIL import Image
+        with os.fdopen(self.write, "wb") as output:
+            while not self.stopped.is_set():
+                frame = io.BytesIO()
+                Image.fromarray(self.camera.frame()).save(frame, "JPEG", quality=95)
+                try:
+                    output.write(frame.getvalue())
+                    output.flush()
+                except BrokenPipeError:
+                    return
+                self.stopped.wait(0.02)
+
+    def poll(self):
+        return 0 if self.stopped.is_set() else None
+
+    def send_signal(self, number):
+        self.signals.append(number)
+        self.stopped.set()
+
+    def kill(self):
+        self.stopped.set()
+
+    def wait(self, timeout=None):
+        self.thread.join(timeout)
+        return 0
 
 
 class AutofocusTests(ConfiguredTests):

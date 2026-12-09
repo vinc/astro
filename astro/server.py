@@ -35,7 +35,9 @@ from astro import capture as capture_command, center, chart, convert, focus, sta
 from astro.capture import (
     CAMERA_SETTINGS, DEFAULTS as CAPTURE_DEFAULTS, KINDS, TARGETS, capture_series, series_directory,
 )
-from astro.lib.camera import capture, display_limits, live_preview, move_focus, read_image, stack_display_limits
+from astro.lib.camera import (
+    LiveView, capture, display_limits, move_focus, read_image, stack_display_limits,
+)
 from astro.lib.catalog import AmbiguousObject, resolve
 from astro.lib.config import (
     SOLVE, add_observer_arguments, camera_profile, camera_timezone, command_settings, observer_location, solve_scale,
@@ -496,6 +498,8 @@ class App:
         self.capturing = None
         self.series = None
         self.live = None
+        # Set while a lens move waits for the camera, which the Focus tab's live view hands over between two streams
+        self.focus_paused = threading.Event()
         self.saved = 0.0
         # Forecasts and orbital elements are cached in files, which one request at a time keeps whole
         self.weather_lock = threading.Lock()
@@ -622,23 +626,61 @@ class App:
         count = 0
         source = f"live view at zoom {zoom}" if live else f"RAW captures at {shutterspeed}"
         self.hub.log(f"Measuring focus from {source}; lower HFR is better")
+
+        def show(path):
+            nonlocal best, history, count
+            data, stars, hfr, title = focus.measure_frame(path, self.radius)
+            count += 1
+            if hfr is not None:
+                best = hfr if best is None else min(best, hfr)
+                title = f"{focus.hfr_text(hfr, path, self.camera)} | {len(stars)} stars | best {best:.2f}"
+            history = (history + [(count, hfr)])[-50:]
+            image = self.images.put("focus", render_focus(data, stars, title, history, "Frame"))
+            self.hub.publish("focus", title=title, hfr=hfr, best=best, stars=len(stars), frame=count, image=image)
+
+        if live:
+            self.live_focus(stop, zoom, iso, interval, show)
+            return
         while not stop.is_set():
             with tempfile.TemporaryDirectory(prefix="astro-focus-") as temporary:
                 try:
-                    path = live_preview(temporary, zoom, iso=iso) if live else capture(temporary, shutterspeed, iso)
+                    path = capture(temporary, shutterspeed, iso)
                 except subprocess.CalledProcessError as exc:
                     self.hub.log(f"{error_text(exc)}; retrying with the next capture")
                     stop.wait(max(interval, 1))
                     continue
-                data, stars, hfr, title = focus.measure_frame(path, self.radius)
-                count += 1
-                if hfr is not None:
-                    best = hfr if best is None else min(best, hfr)
-                    title = f"{focus.hfr_text(hfr, path, self.camera)} | {len(stars)} stars | best {best:.2f}"
-            history = (history + [(count, hfr)])[-50:]
-            image = self.images.put("focus", render_focus(data, stars, title, history, "Frame"))
-            self.hub.publish("focus", title=title, hfr=hfr, best=best, stars=len(stars), frame=count, image=image)
+                show(path)
             stop.wait(interval)
+
+    def live_focus(self, stop, zoom, iso, interval, show):
+        """Measure the latest frame of a live view kept on, handing the camera over for each lens move."""
+        def wait(seconds):
+            # A lens move asked for meanwhile ends the wait, so it never waits for the next frame
+            end = time.monotonic() + seconds
+            while not (stop.is_set() or self.focus_paused.is_set()) and time.monotonic() < end:
+                stop.wait(min(0.05, end - time.monotonic()))
+
+        with tempfile.TemporaryDirectory(prefix="astro-focus-") as temporary:
+            path = Path(temporary) / "live.jpg"
+            while not stop.is_set():
+                failed = False
+                with camera_lock, LiveView(zoom, iso) as view:
+                    number = 0
+                    while not (stop.is_set() or self.focus_paused.is_set()):
+                        frame = view.frame(number)
+                        if frame is None:
+                            failed = True
+                            self.hub.log(f"{view.error()}; retrying")
+                            break
+                        number, data = frame
+                        path.write_bytes(data)
+                        show(path)
+                        wait(interval)
+                if failed:
+                    stop.wait(max(interval, 1))
+                # The move takes the camera, and live view starts again once it is done
+                while self.focus_paused.is_set() and not stop.is_set():
+                    stop.wait(0.05)
 
     def focus_auto(self, body):
         self.need_live_view()
@@ -680,11 +722,15 @@ class App:
             # A capture releases the camera between frames, where a move would change the focus mid-series
             if running not in (None, "focus"):
                 raise RequestError(f"The lens can only be moved while idle or focusing, not during {running}", 409)
-            # Between two live-view frames, the camera lock lets this move in
+            # A live view hands the camera over, and starts again once the lens has moved
+            if running == "focus":
+                self.focus_paused.set()
             try:
                 move_focus(steps, size)
             except subprocess.CalledProcessError as exc:
                 raise RequestError(f"Could not move the focus: {error_text(exc)}", 502) from exc
+            finally:
+                self.focus_paused.clear()
         self.hub.log(f"Moved focus {'Far' if steps > 0 else 'Near'} {size} x{abs(steps)}")
         return {"ok": True}
 

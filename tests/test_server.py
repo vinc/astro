@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -28,9 +29,10 @@ class ServerCase(unittest.TestCase):
 
     def setUp(self):
         self.fake = FakeCamera(best=1)
-        patcher = patch.object(gphoto.subprocess, "run", side_effect=self.fake)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name, fake in (("run", self.fake), ("Popen", self.fake.popen)):
+            patcher = patch.object(gphoto.subprocess, name, side_effect=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.start(camera.CAMERAS["Canon EOS 600D"])
 
     def start(self, profile, observer={"lat": 51.18, "lon": -1.83, "elevation": 0.1}):
@@ -104,7 +106,11 @@ class ServerTests(ServerCase):
         self.assertEqual(body["stopped"], "focus")
         self.app.jobs.join(timeout=30)
         self.assertIsNone(self.latest("job")["name"])
-        self.assertTrue(any("--capture-preview" in command and "eoszoom=5" in command for command in self.fake.commands))
+        # One gphoto2 run keeps live view on for every frame, and leaves it as on Ctrl-C
+        streams = [command for command in self.fake.commands if "--capture-movie" in command]
+        self.assertEqual(len(streams), 1)
+        self.assertIn("eoszoom=5", streams[0])
+        self.assertFalse(any("--capture-preview" in command for command in self.fake.commands))
 
     def test_log_lines_reach_browsers_only_when_debugging(self):
         _, _, body = self.get("/api/config")
@@ -130,6 +136,39 @@ class ServerTests(ServerCase):
         status, _ = self.post("/api/focus/move", {"steps": -1, "size": 1})
         self.assertEqual(self.fake.position, 5)
         self.assertIn("Moved focus Near 1 x1", self.app.hub.logs[-1]["text"])
+
+    def test_a_lens_move_while_focusing_in_live_view_restarts_the_stream(self):
+        self.post("/api/focus/start", {"live": True, "interval": 0})
+        self.wait_for(lambda: (self.latest("focus") or {}).get("frame", 0) >= 1)
+        # The status check leaves the camera to the stream
+        self.app.check_status()
+        self.assertTrue(self.latest("status")["busy"])
+        self.assertEqual(self.post("/api/focus/move", {"steps": 1, "size": 2}), (200, {"ok": True}))
+        self.assertEqual(self.fake.position, 2)
+        frames = self.latest("focus")["frame"]
+        self.wait_for(lambda: self.latest("focus")["frame"] > frames)
+        self.post("/api/stop")
+        self.app.jobs.join(timeout=30)
+        commands = [command for command in self.fake.commands if "--capture-movie" in command
+                    or any(option.startswith("manualfocusdrive") for option in command)]
+        self.assertEqual(["--capture-movie" in command for command in commands], [True, False, True])
+
+    def test_live_focus_retries_once_the_stream_fails(self):
+        def failing(command, **kwargs):
+            process = self.fake.popen(command, **kwargs)
+            process.stopped.set()
+            process.stderr = io.BytesIO(
+                b"*** Error ***\nAn error occurred in the io-library ('Could not claim the USB device')\n")
+            return process
+
+        with patch.object(gphoto.subprocess, "Popen", side_effect=failing):
+            self.post("/api/focus/start", {"live": True, "interval": 0})
+            self.wait_for(lambda: any("Could not claim the USB device" in event["text"] for event in self.app.hub.logs))
+        # Once the camera answers again, so does live view
+        self.wait_for(lambda: (self.latest("focus") or {}).get("frame", 0) >= 1)
+        self.assertEqual(self.app.jobs.running(), "focus")
+        self.post("/api/stop")
+        self.app.jobs.join(timeout=30)
 
     def test_a_job_cannot_start_while_a_lens_move_is_underway(self):
         checked, release = threading.Event(), threading.Event()
