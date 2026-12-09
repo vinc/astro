@@ -117,6 +117,10 @@ def live_preview(directory, zoom=None, drive=0, step=2, iso=None):
         raise RuntimeError("Expected one downloaded live-view frame")
     return files[0]
 
+# What gphoto2 --capture-movie prints of its own, as it starts, fails or ends a stream
+MOVIE_NOTICES = ("Capturing preview frames", "Movie capture", "ERROR: Movie capture", "Ctrl-C pressed")
+
+
 class LiveView:
     """Keep the camera in live view, streaming its frames from one gphoto2 process until closed.
 
@@ -133,7 +137,10 @@ class LiveView:
             command += ["--set-config", f"eoszoom={zoom}"]
         command += ["--capture-movie", "--stdout"]
         try:
-            self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENGLISH)
+            # A session of its own, so Ctrl-C in the terminal reaches only Astro, whose close sends the one SIGINT:
+            # gphoto2 aborts on a second one, without taking the camera out of live view
+            self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENGLISH,
+                                            start_new_session=True)
         except FileNotFoundError:
             raise SystemExit("gphoto2 not found")
         self.condition = threading.Condition()
@@ -141,8 +148,8 @@ class LiveView:
         self.count = 0
         self.ended = False
         self.messages = deque(maxlen=20)
-        self.threads = [threading.Thread(target=target, daemon=True)
-                        for target in (self._read_frames, self._read_messages)]
+        self.message_reader = threading.Thread(target=self._read_messages, daemon=True)
+        self.threads = [threading.Thread(target=self._read_frames, daemon=True), self.message_reader]
         for thread in self.threads:
             thread.start()
 
@@ -173,9 +180,14 @@ class LiveView:
             return (self.count, self.latest) if self.count > after else None
 
     def error(self):
-        """Return gphoto2's last message, as why the stream ended."""
-        messages = [message for message in self.messages if message]
-        return messages[-1] if messages else "Live view stopped"
+        """Return why the stream ended: libgphoto2's last error, else gphoto2's own."""
+        # gphoto2 prints its last lines as it exits, after the end of its stream
+        self.message_reader.join(2)
+        messages = [message for message in self.messages if message and message != "Error"]
+        # Its notices of the stream starting and ending, with the frames it took, tell nothing of a failure
+        failures = [message for message in messages if not message.startswith(MOVIE_NOTICES)]
+        generic = [message for message in messages if "Movie capture error" in message]
+        return (failures or generic or ["Live view stopped"])[-1]
 
     def close(self):
         if self.process.poll() is None:
